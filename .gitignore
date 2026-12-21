@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+STMT*.pdf
+parsed_transactions.csv
+internal_ledger.csv
+backup_internal_ledger.csv
+exception_report.xlsx
+*.xlsx
+.DS_Store
+Thumbs.db
+.vscode/
