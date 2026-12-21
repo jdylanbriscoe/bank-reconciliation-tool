@@ -1,0 +1,48 @@
+keyword,category,flow
+PAYROLL,Payroll / Wages,Income
+DIRECT DEPOSIT,Payroll / Wages,Income
+CLIENT PAYMENT,Client / Business Income,Income
+INVOICE,Client / Business Income,Income
+DIVIDEND,Interest & Dividends,Income
+INTEREST EARNED,Interest & Dividends,Income
+REFUND,Refunds & Reimbursements,Income
+CREDIT CARD PAYMENT,Credit Card Payment,Transfer
+CARD PAYMENT,Credit Card Payment,Transfer
+ATM,Cash / ATM,Transfer
+CASH WITHDRAWAL,Cash / ATM,Transfer
+TRANSFER,Internal Transfer,Transfer
+INTERNATIONAL TRANSACTION FEE,Bank Fees,Expense
+OVERDRAFT FEE,Bank Fees,Expense
+SERVICE FEE,Bank Fees,Expense
+MONTHLY FEE,Bank Fees,Expense
+WIRE FEE,Bank Fees,Expense
+SOFTWARE,Software & Subscriptions,Expense
+SUBSCRIPTION,Software & Subscriptions,Expense
+CLOUD HOSTING,Software & Subscriptions,Expense
+SAAS,Software & Subscriptions,Expense
+STREAMING,Software & Subscriptions,Expense
+RENT,Rent / Housing,Expense
+MORTGAGE,Rent / Housing,Expense
+UTILITY,Utilities,Expense
+ELECTRIC,Utilities,Expense
+WATER BILL,Utilities,Expense
+INTERNET,Utilities,Expense
+PHONE BILL,Utilities,Expense
+GROCERY,Groceries / Food,Expense
+SUPERMARKET,Groceries / Food,Expense
+RESTAURANT,Dining & Restaurants,Expense
+COFFEE,Dining & Restaurants,Expense
+FUEL,Fuel & Auto,Expense
+GAS STATION,Fuel & Auto,Expense
+PARKING,Fuel & Auto,Expense
+TOLL,Tolls & Travel,Expense
+AIRLINE,Tolls & Travel,Expense
+HOTEL,Tolls & Travel,Expense
+OFFICE SUPPLY,Office & Supplies,Expense
+SHIPPING,Office & Supplies,Expense
+POSTAGE,Office & Supplies,Expense
+INSURANCE,Insurance,Expense
+TUITION,Education,Expense
+UNIVERSITY,Education,Expense
+COLLEGE,Education,Expense
+DONATION,Charitable / Giving,Expense
