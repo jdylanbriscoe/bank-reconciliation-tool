@@ -1,7 +1,7 @@
 import io
 import os
 import tempfile
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pandas as pd
 import pdfplumber
@@ -10,17 +10,32 @@ import streamlit as st
 from parse_statement import parse_page_lines, verify_running_balance
 from reconcile import (
     append_to_master_ledger,
+    backup_ledger_file,
+    build_reconciliation_proof,
+    can_undo_last_append,
     classify_exceptions,
+    detect_anomalies,
     filter_ledger_by_bank_dates,
+    init_audit_log,
     load_bank_df,
+    log_action,
     reconcile,
+    undo_last_append,
 )
 from categorize_ledger import (
+    DEFAULT_RULES,
     DEFAULT_RULES_PATH,
+    build_budget_vs_actual,
     build_category_summary,
     categorize_transactions,
+    load_budget,
     load_or_create_rules,
+    load_overrides,
+    prepare_explorer_df,
+    save_budget,
+    save_overrides,
     save_rules,
+    summarize_explorer_df,
 )
 
 st.set_page_config(page_title="Bank Reconciliation & Ledger Tool", layout="wide")
@@ -33,8 +48,14 @@ if "results" not in st.session_state:
 if "rules_df" not in st.session_state:
     st.session_state.rules_df = load_or_create_rules(DEFAULT_RULES_PATH)
 
-tab_recon, tab_analyze = st.tabs(["1. Bank Reconciliation", "2. Ledger Analyzer"])
-
+tab_recon, tab_analyze, tab_explorer, tab_batch = st.tabs(
+    [
+        "1. Bank Reconciliation",
+        "2. Ledger Analyzer",
+        "3. Transaction & Deduction Explorer",
+        "4. Batch PDF Reconciliation",
+    ]
+)
 # ============================================================
 # TAB 1: BANK RECONCILIATION
 # ============================================================
@@ -90,6 +111,9 @@ with tab_recon:
                 discrepancies = verify_running_balance(bank_raw)
 
             ledger_df = get_ledger(ledger_file, use_local)
+            if ledger_df is not None and "status" not in ledger_df.columns:
+                ledger_df["status"] = "UNRECONCILED"
+
             results = {
                 "bank_raw": bank_raw,
                 "discrepancies": discrepancies,
@@ -170,6 +194,16 @@ with tab_recon:
                 f"{ledger_m['matched'].sum()} / {len(ledger_filtered)}",
             )
 
+            proof_df = build_reconciliation_proof(bank_raw, bank_m)
+            if not proof_df.empty:
+                st.markdown("### Proof of Reconciliation")
+                st.dataframe(proof_df, use_container_width=True)
+                diff_val = proof_df.iloc[-1]["amount"]
+                if abs(diff_val) < 0.01:
+                    st.success("Proof of Reconciliation ties out (Difference = $0.00).")
+                else:
+                    st.warning(f"Proof does not tie out: Difference = ${diff_val:,.2f}")
+
             st.markdown("### Classified Exceptions")
             if classified.empty:
                 st.info("No exceptions found. Everything reconciles.")
@@ -180,6 +214,28 @@ with tab_recon:
                 st.dataframe(ub, use_container_width=True)
             with st.expander("Unmatched ledger entries"):
                 st.dataframe(ul, use_container_width=True)
+
+            if "status" in ledger_m.columns:
+                cleared_count = (ledger_m["status"] == "CLEARED").sum()
+                uncleared_count = (ledger_m["status"] == "UNRECONCILED").sum()
+                st.caption(
+                    f"Cleared status in window: {cleared_count} CLEARED / {uncleared_count} UNRECONCILED"
+                )
+            # --- Duplicate & Outlier / Anomaly Check ---
+            st.markdown("### Anomaly & Duplicate Check")
+            bank_anom_df = bank_m.rename(columns={"posted_date": "date"})
+            anomalies = detect_anomalies(
+                bank_anom_df,
+                amount_col="amount",
+                date_col="date",
+                desc_col="description",
+                category_col=None,
+            )
+            if anomalies.empty:
+                st.success("No duplicate or outlier anomalies detected in this statement.")
+            else:
+                st.warning(f"Found {len(anomalies)} potential anomaly/anomalies in the statement.")
+                st.dataframe(anomalies, use_container_width=True)
 
             # --- Append MISSING_IN_LEDGER ---
             if classified.empty or "type" not in classified.columns:
@@ -198,10 +254,19 @@ with tab_recon:
                     "Append MISSING_IN_LEDGER items to master ledger",
                     key="btn_append_ledger",
                 ):
+                    backup_path = backup_ledger_file(MASTER_LEDGER_PATH)
+
                     updated = append_to_master_ledger(
                         ledger_df, load_bank_df(bank_raw), missing_in_ledger
                     )
                     updated.to_csv(MASTER_LEDGER_PATH, index=False)
+
+                    log_action(
+                        "APPEND_LEDGER",
+                        f"Appended {len(missing_in_ledger)} MISSING_IN_LEDGER rows "
+                        f"({len(ledger_df)} -> {len(updated)} rows)",
+                        backup_file=backup_path,
+                    )
 
                     st.session_state.results["ledger_df"] = updated
                     bank = load_bank_df(bank_raw)
@@ -238,12 +303,60 @@ with tab_recon:
                     )
                     st.rerun()
 
+            # --- Undo Last Append ---
+            can_undo, _ = can_undo_last_append()
+            if can_undo:
+                if st.button("Undo Last Append", key="btn_undo_append"):
+                    ok, msg = undo_last_append(MASTER_LEDGER_PATH)
+                    if ok:
+                        restored_ledger = pd.read_csv(MASTER_LEDGER_PATH)
+                        st.session_state.results["ledger_df"] = restored_ledger
+                        bank = load_bank_df(bank_raw)
+                        ledger_filtered_u = filter_ledger_by_bank_dates(
+                            restored_ledger, bank, buffer_days=5
+                        )
+                        bank_mu, ledger_mu, ub_u, ul_u = reconcile(
+                            bank, ledger_filtered_u, date_tolerance_days=4
+                        )
+                        earliest_bank_date = (
+                            min(
+                                (datetime.strptime(d, "%m-%d-%y") for d in bank_raw["posted_date"]),
+                                default=None,
+                            )
+                            if not bank_raw.empty
+                            else None
+                        )
+                        classified_u = classify_exceptions(
+                            ub_u, ul_u, earliest_bank_date=earliest_bank_date
+                        )
+                        st.session_state.results.update({
+                            "ledger_filtered": ledger_filtered_u,
+                            "bank_m": bank_mu,
+                            "ledger_m": ledger_mu,
+                            "ub": ub_u,
+                            "ul": ul_u,
+                            "classified": classified_u,
+                        })
+                        st.success(msg)
+                        st.rerun()
+
+            # --- Reconciliation Action Log ---
+            st.markdown("### Reconciliation Action Log")
+            audit_df = init_audit_log()
+            if not audit_df.empty:
+                st.dataframe(audit_df, use_container_width=True)
+            else:
+                st.caption("No actions logged yet.")
+
             # --- Exception report download ---
             output = io.BytesIO()
             with pd.ExcelWriter(output, engine="openpyxl") as writer:
                 ub.to_excel(writer, sheet_name="Unmatched_Bank", index=False)
                 ul.to_excel(writer, sheet_name="Unmatched_Ledger", index=False)
                 classified.to_excel(writer, sheet_name="Classified", index=False)
+                init_audit_log().to_excel(writer, sheet_name="Audit_Log", index=False)
+                if not proof_df.empty:
+                    proof_df.to_excel(writer, sheet_name="Reconciliation_Proof", index=False)
             output.seek(0)
 
             st.download_button(
@@ -266,8 +379,13 @@ with tab_recon:
                     "date": bank["posted_date"],
                     "amount": bank["bank_amount"],
                     "description": bank["description"].str[:80],
+                    "status": "CLEARED",
                 })
                 new_ledger.to_csv(MASTER_LEDGER_PATH, index=False)
+                log_action(
+                    "CREATE_LEDGER",
+                    f"Created master ledger from statement with {len(new_ledger)} rows",
+                )
                 st.session_state.results["ledger_df"] = new_ledger
                 st.session_state.results["ledger_filtered"] = new_ledger
                 st.session_state.results["bank_m"] = bank.assign(matched=True)
@@ -303,7 +421,6 @@ with tab_analyze:
         "Add rules below, run classification, and export a categorized Excel workbook."
     )
 
-    # Choose which ledger to analyze
     analyze_col1, analyze_col2 = st.columns(2)
 
     with analyze_col1:
@@ -321,7 +438,6 @@ with tab_analyze:
 
     with analyze_col2:
         st.subheader("2. Category Rules")
-        # Show rules expander / editor
         with st.expander("View / Edit Category Rules", expanded=False):
             edited_rules = st.data_editor(
                 st.session_state.rules_df,
@@ -343,7 +459,6 @@ with tab_analyze:
                     st.success("Reset rules to default starter set.")
                     st.rerun()
 
-    # Load ledger to analyze
     if analyze_ledger_file is not None:
         analyze_ledger = pd.read_csv(io.BytesIO(analyze_ledger_file.getvalue()))
     elif analyze_use_local and os.path.exists(MASTER_LEDGER_PATH):
@@ -360,6 +475,8 @@ with tab_analyze:
 
             st.session_state["categorized_df"] = categorized
             st.session_state["summary_df"] = summary
+            st.session_state["explorer_base_df"] = prepare_explorer_df(categorized)
+            st.session_state["categorized_version"] = st.session_state.get("categorized_version", 0) + 1
 
         if "categorized_df" in st.session_state and st.session_state["categorized_df"] is not None:
             categorized = st.session_state["categorized_df"]
@@ -370,18 +487,28 @@ with tab_analyze:
 
             c1, c2, c3 = st.columns(3)
             c1.metric("Total Transactions", len(categorized))
-            c2.metric("Total Inflows", f"${categorized[categorized['amount'] > 0]['amount'].sum():,.2f}")
-            c3.metric("Total Outflows", f"${categorized[categorized['amount'] < 0]['amount'].sum():,.2f}")
+            c2.metric(
+                "Total Inflows (+)",
+                f"${categorized[categorized['amount'] > 0]['amount'].sum():,.2f}",
+            )
+            c3.metric(
+                "Total Outflows (-)",
+                f"${categorized[categorized['amount'] < 0]['amount'].sum():,.2f}",
+            )
 
             st.markdown("### Categorized Transactions")
             st.dataframe(categorized, use_container_width=True)
 
             uncategorized = categorized[categorized["category"] == "UNCATEGORIZED"]
             if not uncategorized.empty:
-                st.warning(f"{len(uncategorized)} transactions are UNCATEGORIZED — add keyword rules to classify them.")
-                st.dataframe(uncategorized[["date", "amount", "description"]], use_container_width=True)
+                st.warning(
+                    f"{len(uncategorized)} transactions are UNCATEGORIZED — add keyword rules to classify them."
+                )
+                st.dataframe(
+                    uncategorized[["date", "amount", "description"]],
+                    use_container_width=True,
+                )
 
-            # Excel Export
             output = io.BytesIO()
             with pd.ExcelWriter(output, engine="openpyxl") as writer:
                 categorized.to_excel(writer, sheet_name="Categorized_Ledger", index=False)
@@ -399,4 +526,585 @@ with tab_analyze:
                 key="dl_categorized",
             )
     else:
-        st.info("Upload a ledger CSV or enable 'Use local internal_ledger.csv' to begin analysis.")
+        st.info(
+            "Upload a ledger CSV or enable 'Use local internal_ledger.csv' to begin analysis."
+        )
+
+
+# ============================================================
+# TAB 3: TRANSACTION & DEDUCTION EXPLORER
+# ============================================================
+with tab_explorer:
+    if st.button("Refresh Explorer Data", key="btn_refresh_explorer"):
+        if os.path.exists(MASTER_LEDGER_PATH):
+            latest_ledger = pd.read_csv(MASTER_LEDGER_PATH)
+            fresh_cat = categorize_transactions(latest_ledger, st.session_state.rules_df)
+            st.session_state["categorized_df"] = fresh_cat
+            st.session_state["summary_df"] = build_category_summary(fresh_cat)
+            st.session_state["explorer_base_df"] = prepare_explorer_df(
+                fresh_cat, load_overrides()
+            )
+            st.session_state["explorer_rules_hash"] = st.session_state.rules_df.to_csv(index=False)
+            st.success("Explorer data refreshed from latest internal_ledger.csv and overrides.")
+            st.rerun()
+        elif st.session_state.get("categorized_df") is not None:
+            st.session_state["explorer_base_df"] = prepare_explorer_df(
+                st.session_state["categorized_df"], load_overrides()
+            )
+            st.success("Explorer data refreshed.")
+            st.rerun()
+        else:
+            st.warning("Run Categorization & Analysis in Tab 2 first, or create a master ledger in Tab 1.")
+
+    st.caption(
+        "Filter categorized transactions across multiple categories/flows, uncheck items that "
+        "should not be included (e.g., personal charges), and export a clean deduction schedule."
+    )
+
+    # Reuse categorized data if already run in Tab 2; otherwise allow using local/uploaded ledger
+    if "categorized_df" not in st.session_state or st.session_state["categorized_df"] is None:
+        st.info(
+            "Run 'Run Categorization & Analysis' in Tab 2 first, or load a categorized ledger below."
+        )
+        if os.path.exists(MASTER_LEDGER_PATH):
+            if st.button("Categorize local internal_ledger.csv now", key="btn_tab3_categorize_local"):
+                local_df = pd.read_csv(MASTER_LEDGER_PATH)
+                cat_df = categorize_transactions(local_df, st.session_state.rules_df)
+                st.session_state["categorized_df"] = cat_df
+                st.session_state["summary_df"] = build_category_summary(cat_df)
+                st.session_state["explorer_base_df"] = prepare_explorer_df(cat_df)
+                st.rerun()
+    else:
+        # Rebuild explorer base if categorized_df changed (new run, new rules, or new ledger)
+        current_cat_df = st.session_state.get("categorized_df")
+        current_row_count = len(current_cat_df) if current_cat_df is not None else 0
+        cached_row_count = (
+            len(st.session_state["explorer_base_df"])
+            if st.session_state.get("explorer_base_df") is not None
+            else -1
+        )
+
+        if (
+            st.session_state.get("explorer_base_df") is None
+            or cached_row_count != current_row_count
+            or st.session_state.get("explorer_rules_hash") != st.session_state.rules_df.to_csv(index=False)
+        ):
+            st.session_state["explorer_base_df"] = prepare_explorer_df(current_cat_df)
+            st.session_state["explorer_rules_hash"] = st.session_state.rules_df.to_csv(index=False)
+
+        base_df = st.session_state["explorer_base_df"]
+
+        # Ensure manual_category / memo columns exist even if explorer_base_df came from older session state
+        if "manual_category" not in base_df.columns:
+            base_df = prepare_explorer_df(
+                st.session_state["categorized_df"], load_overrides()
+            )
+            st.session_state["explorer_base_df"] = base_df
+
+        st.markdown("### 0. Date Range / Tax Year Filter")
+
+        base_dates_parsed = pd.to_datetime(base_df["date"], format="%m-%d-%y", errors="coerce").dt.date
+        valid_dates = base_dates_parsed.dropna()
+        min_date = valid_dates.min() if not valid_dates.empty else datetime.today().date()
+        max_date = valid_dates.max() if not valid_dates.empty else datetime.today().date()
+
+        # Initialize the widget's session state key directly (the widget uses this key)
+        if "explorer_date_range" not in st.session_state:
+            st.session_state["explorer_date_range"] = (min_date, max_date)
+
+        preset_col1, preset_col2, preset_col3, preset_col4 = st.columns(4)
+
+        with preset_col1:
+            if st.button("All Dates", key="btn_date_all"):
+                st.session_state["explorer_date_range"] = (min_date, max_date)
+        with preset_col2:
+            if st.button("This Year", key="btn_date_year"):
+                today = datetime.today().date()
+                st.session_state["explorer_date_range"] = (
+                    datetime(today.year, 1, 1).date(),
+                    datetime(today.year, 12, 31).date(),
+                )
+        with preset_col3:
+            if st.button("Current Quarter", key="btn_date_q"):
+                today = datetime.today().date()
+                q_start_month = ((today.month - 1) // 3) * 3 + 1
+                q_start = datetime(today.year, q_start_month, 1).date()
+                q_end_month = q_start_month + 2
+                if q_end_month == 12:
+                    q_end = datetime(today.year, 12, 31).date()
+                else:
+                    q_end = (datetime(today.year, q_end_month + 1, 1) - timedelta(days=1)).date()
+                st.session_state["explorer_date_range"] = (q_start, q_end)
+        with preset_col4:
+            if st.button("Last 90 Days", key="btn_date_90"):
+                today = datetime.today().date()
+                st.session_state["explorer_date_range"] = (today - timedelta(days=90), today)
+
+        selected_date_range = st.date_input(
+            "Date range",
+            key="explorer_date_range",
+        )
+
+        if isinstance(selected_date_range, tuple) and len(selected_date_range) == 2:
+            date_start, date_end = selected_date_range
+        else:
+            date_start, date_end = min_date, max_date
+
+        st.markdown("### 1. Filter Categories & Flows")
+        all_cats = sorted(base_df["category"].dropna().unique().tolist())
+        all_flows = sorted(base_df["flow"].dropna().unique().tolist())
+
+        f_col1, f_col2, f_col3 = st.columns([2, 1.5, 1.5])
+
+        with f_col1:
+            selected_categories = st.multiselect(
+                "Select categories to inspect (leave empty for all)",
+                options=all_cats,
+                default=[],
+                key="explorer_categories",
+            )
+        with f_col2:
+            selected_flows = st.multiselect(
+                "Filter by flow",
+                options=all_flows,
+                default=["Expense"],
+                key="explorer_flows",
+            )
+        with f_col3:
+            search_text = st.text_input(
+                "Search description", value="", key="explorer_search"
+            ).strip().upper()
+
+        # Apply category/flow/search filter for display
+        mask = pd.Series(True, index=base_df.index)
+        # Date range filter
+        mask &= (base_dates_parsed >= date_start) & (base_dates_parsed <= date_end)
+        if selected_categories:
+            mask &= base_df["category"].isin(selected_categories)
+        if selected_flows:
+            mask &= base_df["flow"].isin(selected_flows)
+        if search_text:
+            mask &= base_df["description"].astype(str).str.upper().str.contains(search_text, na=False)
+
+        filtered_ids = base_df[mask]["tx_id"].tolist()
+
+        st.markdown("### 2. Review & Uncheck Personal / Non-Deductible Items")
+        st.caption(
+            "Uncheck the 'include' box on any transaction that should be excluded from your total."
+        )
+
+        display_cols = [
+            "include", "tx_id", "date", "final_category", "auto_category",
+            "manual_category", "memo", "flow", "deduction_amount", "amount", "description"
+        ]
+
+        filtered_view = base_df[base_df["tx_id"].isin(filtered_ids)][display_cols].copy()
+
+        edited_view = st.data_editor(
+            filtered_view,
+            column_config={
+                "include": st.column_config.CheckboxColumn("Include?", default=True),
+                "tx_id": st.column_config.TextColumn("ID", disabled=True),
+                "date": st.column_config.TextColumn("Date", disabled=True),
+                "final_category": st.column_config.TextColumn("Final Category", disabled=True),
+                "auto_category": st.column_config.TextColumn("Rule Category", disabled=True),
+                "manual_category": st.column_config.TextColumn("Override Category (editable)"),
+                "memo": st.column_config.TextColumn("Memo / Business Purpose (editable)"),
+                "flow": st.column_config.TextColumn("Flow", disabled=True),
+                "deduction_amount": st.column_config.NumberColumn("Abs Amount", format="$%.2f", disabled=True),
+                "amount": st.column_config.NumberColumn("Signed Amount", format="$%.2f", disabled=True),
+                "description": st.column_config.TextColumn("Description", disabled=True),
+            },
+            hide_index=True,
+            use_container_width=True,
+            disabled=["tx_id", "date", "final_category", "auto_category", "flow", "deduction_amount", "amount", "description"],
+            key="explorer_editor",
+        )
+
+        # Write back include flags + manual overrides/memos to base_df and disk
+        updated_include = dict(zip(edited_view["tx_id"], edited_view["include"]))
+        updated_manual = dict(zip(edited_view["tx_id"], edited_view["manual_category"].fillna("")))
+        updated_memo = dict(zip(edited_view["tx_id"], edited_view["memo"].fillna("")))
+
+        base_df["include"] = base_df["tx_id"].map(
+            lambda tid: updated_include.get(tid, base_df.loc[base_df["tx_id"] == tid, "include"].iloc[0])
+        )
+        base_df["manual_category"] = base_df["tx_id"].map(
+            lambda tid: updated_manual.get(tid, base_df.loc[base_df["tx_id"] == tid, "manual_category"].iloc[0])
+        )
+        base_df["memo"] = base_df["tx_id"].map(
+            lambda tid: updated_memo.get(tid, base_df.loc[base_df["tx_id"] == tid, "memo"].iloc[0])
+        )
+        base_df["final_category"] = base_df.apply(
+            lambda r: r["manual_category"].strip() if str(r["manual_category"]).strip() else r["auto_category"],
+            axis=1,
+        )
+
+        # Persist overrides to manual_overrides.csv (keyed by tx_key)
+        ov_df = pd.DataFrame({
+            "tx_key": base_df["tx_key"],
+            "manual_category": base_df["manual_category"].fillna(""),
+            "memo": base_df["memo"].fillna(""),
+        })
+        save_overrides(ov_df)
+
+        st.session_state["explorer_base_df"] = base_df
+
+        # Build summary on the active filter (respecting category/flow/search + include flags)
+        mask_all = pd.Series(True, index=base_df.index)
+        mask_all &= (base_dates_parsed >= date_start) & (base_dates_parsed <= date_end)
+        if selected_categories:
+            mask_all &= base_df["category"].isin(selected_categories)
+        if selected_flows:
+            mask_all &= base_df["flow"].isin(selected_flows)
+        if search_text:
+            mask_all &= base_df["description"].astype(str).str.upper().str.contains(search_text, na=False)
+
+        active_df = base_df[mask_all]
+
+        included_df = active_df[active_df["include"] == True]
+        excluded_df = active_df[active_df["include"] == False]
+
+        total_deduction = float(included_df["deduction_amount"].sum())
+        total_excluded = float(excluded_df["deduction_amount"].sum())
+
+        st.markdown("### 3. Totals for Current Selection")
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Included Transactions", f"{len(included_df)} / {len(active_df)}")
+        m2.metric("Included Total (Abs)", f"${total_deduction:,.2f}")
+        m3.metric("Excluded Total (Abs)", f"${total_excluded:,.2f}")
+
+        # Category-level summary for the current filter
+        summary_rows = []
+        for cat, grp in active_df.groupby("final_category"):
+            inc = grp[grp["include"] == True]
+            exc = grp[grp["include"] == False]
+            summary_rows.append({
+                "category": cat,
+                "included_count": len(inc),
+                "excluded_count": len(exc),
+                "included_total": round(float(inc["deduction_amount"].sum()), 2),
+                "excluded_total": round(float(exc["deduction_amount"].sum()), 2),
+            })
+        cat_summary_df = pd.DataFrame(summary_rows).sort_values("included_total", ascending=False) if summary_rows else pd.DataFrame()
+
+        # --- Budget vs Actual ---
+        st.markdown("### Budget vs. Actual (Current Filter)")
+        all_explorer_cats = sorted(base_df["final_category"].dropna().unique().tolist())
+        budget_df = load_budget(all_explorer_cats)
+
+        with st.expander("Set / Edit Category Budgets", expanded=False):
+            edited_budget = st.data_editor(
+                budget_df,
+                column_config={
+                    "category": st.column_config.TextColumn("Category", disabled=True),
+                    "budget": st.column_config.NumberColumn("Budget ($)", format="$%.2f", min_value=0.0),
+                },
+                hide_index=True,
+                use_container_width=True,
+                key="budget_editor",
+            )
+            if st.button("Save Budgets", key="btn_save_budget"):
+                save_budget(edited_budget)
+                st.success("Budgets saved to budget.csv.")
+                st.rerun()
+
+        bva_df = build_budget_vs_actual(active_df, edited_budget)
+        if bva_df.empty:
+            st.info("No budget data available yet — set budgets in the expander above.")
+        else:
+            st.dataframe(bva_df, use_container_width=True)
+            over_cats = bva_df[bva_df["status"] == "OVER BUDGET"]["category"].tolist()
+            if over_cats:
+                st.warning(f"Over budget in: {', '.join(over_cats)}")
+
+        st.markdown("### Anomaly Check (Current Filter)")
+        anomalies_explorer = detect_anomalies(
+            active_df,
+            amount_col="deduction_amount",
+            date_col="date",
+            desc_col="description",
+            category_col="category",
+        )
+        if anomalies_explorer.empty:
+            st.success("No duplicate or outlier anomalies in the filtered set.")
+        else:
+            st.warning(
+                f"Found {len(anomalies_explorer)} potential anomaly/anomalies in the current selection."
+            )
+            st.dataframe(anomalies_explorer, use_container_width=True)
+
+        st.markdown("#### Summary by Category (Current Filter)")
+        if not cat_summary_df.empty:
+            st.dataframe(cat_summary_df, use_container_width=True)
+        else:
+            st.info("No transactions match the current filter.")
+
+        # Export deduction workbook
+        output = io.BytesIO()
+        with pd.ExcelWriter(output, engine="openpyxl") as writer:
+            included_df[display_cols].to_excel(writer, sheet_name="Included_Transactions", index=False)
+            excluded_df[display_cols].to_excel(writer, sheet_name="Excluded_Transactions", index=False)
+            if not cat_summary_df.empty:
+                cat_summary_df.to_excel(writer, sheet_name="Category_Deduction_Summary", index=False)
+        output.seek(0)
+
+        st.download_button(
+            label="Download deduction_explorer.xlsx",
+            data=output,
+            file_name="deduction_explorer.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="dl_deduction_explorer",
+        )
+
+        # --- One-Click Full Close Package ---
+        st.markdown("### 4. One-Click Full Close Package")
+        st.caption(
+            "Combines reconciliation proof, classified exceptions, categorized ledger, "
+            "included/excluded deductions, audit log, and applied rules into one workbook."
+        )
+        if st.button("Build Full Close Package (.xlsx)", key="btn_full_pkg"):
+            pkg_buf = io.BytesIO()
+            with pd.ExcelWriter(pkg_buf, engine="openpyxl") as writer:
+                # 1. Reconciliation outputs (if available from Tab 1)
+                res = st.session_state.get("results")
+                if res is not None and res.get("classified") is not None:
+                    classified_res = res["classified"]
+                    classified_res.to_excel(writer, sheet_name="Classified_Exceptions", index=False)
+                    if res.get("ub") is not None:
+                        res["ub"].to_excel(writer, sheet_name="Unmatched_Bank", index=False)
+                    if res.get("ul") is not None:
+                        res["ul"].to_excel(writer, sheet_name="Unmatched_Ledger", index=False)
+                    if res.get("bank_raw") is not None and res.get("bank_m") is not None:
+                        proof_pkg = build_reconciliation_proof(res["bank_raw"], res["bank_m"])
+                        if not proof_pkg.empty:
+                            proof_pkg.to_excel(writer, sheet_name="Reconciliation_Proof", index=False)
+
+                # 2. Categorized ledger
+                cat_df = st.session_state.get("categorized_df")
+                if cat_df is not None:
+                    cat_df.to_excel(writer, sheet_name="Categorized_Ledger", index=False)
+
+                # 3. Included / Excluded deductions (current Tab 3 filter)
+                included_df[display_cols].to_excel(writer, sheet_name="Included_Deductions", index=False)
+                excluded_df[display_cols].to_excel(writer, sheet_name="Excluded_Deductions", index=False)
+                if not cat_summary_df.empty:
+                    cat_summary_df.to_excel(writer, sheet_name="Category_Deduction_Summary", index=False)
+
+                # 3b. Anomalies (Tab 3 current filter)
+                if not anomalies_explorer.empty:
+                    anomalies_explorer.to_excel(writer, sheet_name="Anomalies_Detected", index=False)
+
+                # 3c. Budget vs Actual (current Tab 3 filter)
+                if "bva_df" in locals() and not bva_df.empty:
+                    bva_df.to_excel(writer, sheet_name="Budget_vs_Actual", index=False)
+
+                # 4. Audit log
+                init_audit_log().to_excel(writer, sheet_name="Audit_Log", index=False)
+
+                # 5. Applied rules
+                st.session_state.rules_df.to_excel(writer, sheet_name="Rules_Applied", index=False)
+
+            pkg_buf.seek(0)
+            st.download_button(
+                label="Download close_package.xlsx",
+                data=pkg_buf,
+                file_name="close_package.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="dl_close_package",
+            )
+
+# ============================================================
+# TAB 4: BATCH PDF RECONCILIATION
+# ============================================================
+with tab_batch:
+    st.caption(
+        "Upload multiple bank statement PDFs at once. Statements are sorted chronologically, "
+        "verified for running-balance integrity, reconciled against the master ledger, and new "
+        "items are appended in sequence with full audit logging."
+    )
+
+    batch_pdfs = st.file_uploader(
+        "Upload multiple bank statement PDFs",
+        type=["pdf"],
+        accept_multiple_files=True,
+        key="batch_pdf_uploader",
+    )
+
+    bcol1, bcol2 = st.columns(2)
+    with bcol1:
+        auto_append = st.checkbox(
+            "Automatically append MISSING_IN_LEDGER items after each statement",
+            value=True,
+            key="batch_auto_append",
+        )
+    with bcol2:
+        reset_ledger_first = st.checkbox(
+            "Start from uploaded/local ledger (unchecked = auto-create from first PDF if no ledger exists)",
+            value=False,
+            key="batch_reset_ledger",
+        )
+
+    if batch_pdfs:
+        if st.button("Run Batch Reconciliation", type="primary", key="btn_run_batch"):
+            # 1. Parse and sort PDFs by earliest posted_date
+            parsed_statements = []
+            with st.spinner(f"Parsing {len(batch_pdfs)} PDF(s)..."):
+                for uploaded_pdf in batch_pdfs:
+                    df_pdf = parse_uploaded_pdf(uploaded_pdf)
+                    if df_pdf.empty:
+                        st.warning(f"{uploaded_pdf.name}: no transactions parsed — skipping.")
+                        continue
+                    earliest_dt = min(
+                        (datetime.strptime(d, "%m-%d-%y") for d in df_pdf["posted_date"]),
+                        default=None,
+                    )
+                    parsed_statements.append({
+                        "name": uploaded_pdf.name,
+                        "earliest_date": earliest_dt,
+                        "df": df_pdf,
+                    })
+
+            if not parsed_statements:
+                st.error("No valid transactions found in any uploaded PDF.")
+            else:
+                parsed_statements.sort(key=lambda x: x["earliest_date"])
+
+                # 2. Load existing master ledger (or create if missing)
+                if os.path.exists(MASTER_LEDGER_PATH) and not reset_ledger_first:
+                    working_ledger = pd.read_csv(MASTER_LEDGER_PATH)
+                    if "status" not in working_ledger.columns:
+                        working_ledger["status"] = "UNRECONCILED"
+                else:
+                    working_ledger = None
+
+                # Backup original ledger before batch run if it exists
+                if working_ledger is not None:
+                    batch_backup = backup_ledger_file(MASTER_LEDGER_PATH)
+
+                batch_summaries = []
+                ledger_history_snapshots = []
+
+                for stmt in parsed_statements:
+                    stmt_name = stmt["name"]
+                    bank_raw = stmt["df"]
+
+                    # Verify running balance
+                    discrepancies = verify_running_balance(bank_raw)
+
+                    # If no ledger yet, bootstrap from this first chronological PDF
+                    if working_ledger is None:
+                        bank = load_bank_df(bank_raw)
+                        working_ledger = pd.DataFrame({
+                            "ref_id": [f"LEDGER-{i:04d}" for i in range(len(bank))],
+                            "date": bank["posted_date"],
+                            "amount": bank["bank_amount"],
+                            "description": bank["description"].str[:80],
+                            "status": "CLEARED",
+                        })
+                        working_ledger.to_csv(MASTER_LEDGER_PATH, index=False)
+                        log_action(
+                            "CREATE_LEDGER_BATCH",
+                            f"Bootstrapped master ledger from {stmt_name} ({len(working_ledger)} rows)",
+                        )
+                        batch_summaries.append({
+                            "statement": stmt_name,
+                            "earliest_date": stmt["earliest_date"].strftime("%m-%d-%y"),
+                            "parsed_tx": len(bank_raw),
+                            "balance_discrepancies": len(discrepancies),
+                            "matched_bank": len(bank),
+                            "missing_in_ledger": 0,
+                            "appended": 0,
+                            "ledger_rows_after": len(working_ledger),
+                        })
+                        ledger_history_snapshots.append(working_ledger.copy())
+                        continue
+
+                    # Reconcile this statement against working_ledger
+                    bank = load_bank_df(bank_raw)
+                    ledger_filtered = filter_ledger_by_bank_dates(
+                        working_ledger, bank, buffer_days=5
+                    )
+                    bank_m, ledger_m, ub, ul = reconcile(
+                        bank, ledger_filtered, date_tolerance_days=4
+                    )
+                    earliest_bank_date = (
+                        min(
+                            (datetime.strptime(d, "%m-%d-%y") for d in bank_raw["posted_date"]),
+                            default=None,
+                        )
+                        if not bank_raw.empty
+                        else None
+                    )
+                    classified = classify_exceptions(
+                        ub, ul, earliest_bank_date=earliest_bank_date
+                    )
+                    missing_in_ledger = (
+                        classified[classified["type"] == "MISSING_IN_LEDGER"]
+                        if not classified.empty and "type" in classified.columns
+                        else pd.DataFrame()
+                    )
+
+                    appended_count = 0
+                    if auto_append and not missing_in_ledger.empty:
+                        bkp = backup_ledger_file(MASTER_LEDGER_PATH)
+                        working_ledger = append_to_master_ledger(
+                            working_ledger, bank, missing_in_ledger
+                        )
+                        working_ledger.to_csv(MASTER_LEDGER_PATH, index=False)
+                        log_action(
+                            "APPEND_LEDGER_BATCH",
+                            f"{stmt_name}: appended {len(missing_in_ledger)} rows",
+                            backup_file=bkp,
+                        )
+                        appended_count = len(missing_in_ledger)
+
+                    batch_summaries.append({
+                        "statement": stmt_name,
+                        "earliest_date": stmt["earliest_date"].strftime("%m-%d-%y"),
+                        "parsed_tx": len(bank_raw),
+                        "balance_discrepancies": len(discrepancies),
+                        "matched_bank": int(bank_m["matched"].sum()),
+                        "missing_in_ledger": len(missing_in_ledger),
+                        "appended": appended_count,
+                        "ledger_rows_after": len(working_ledger),
+                    })
+                    ledger_history_snapshots.append(working_ledger.copy())
+
+                # 3. Show batch summary
+                st.success(
+                    f"Batch complete: processed {len(batch_summaries)} statement(s). "
+                    f"Final ledger has {len(working_ledger)} rows."
+                )
+                batch_summary_df = pd.DataFrame(batch_summaries)
+                st.markdown("### Batch Summary")
+                st.dataframe(batch_summary_df, use_container_width=True)
+
+                # 4. Refresh session state so other tabs see the updated ledger
+                st.session_state["batch_last_ledger"] = working_ledger
+                if "categorized_df" in st.session_state:
+                    # Force re-categorization when user switches to Tab 2/3
+                    fresh_cat = categorize_transactions(working_ledger, st.session_state.rules_df)
+                    st.session_state["categorized_df"] = fresh_cat
+                    st.session_state["summary_df"] = build_category_summary(fresh_cat)
+                    st.session_state["explorer_base_df"] = prepare_explorer_df(fresh_cat)
+
+                # 5. Download consolidated batch report
+                pkg_buf = io.BytesIO()
+                with pd.ExcelWriter(pkg_buf, engine="openpyxl") as writer:
+                    batch_summary_df.to_excel(writer, sheet_name="Batch_Summary", index=False)
+                    working_ledger.to_excel(writer, sheet_name="Final_Master_Ledger", index=False)
+                    init_audit_log().to_excel(writer, sheet_name="Audit_Log", index=False)
+
+                    # Include the last statement's classified exceptions if available
+                    if not classified.empty:
+                        classified.to_excel(writer, sheet_name="Last_Statement_Exceptions", index=False)
+
+                pkg_buf.seek(0)
+                st.download_button(
+                    label="Download batch_reconciliation_report.xlsx",
+                    data=pkg_buf,
+                    file_name="batch_reconciliation_report.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    key="dl_batch_report",
+                )

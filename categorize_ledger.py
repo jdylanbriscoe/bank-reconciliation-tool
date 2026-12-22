@@ -164,3 +164,197 @@ def build_category_summary(categorized_df: pd.DataFrame) -> pd.DataFrame:
     )
     summary["total_amount"] = summary["total_amount"].round(2)
     return summary
+
+def prepare_explorer_df(categorized_df: pd.DataFrame, overrides_df: pd.DataFrame = None) -> pd.DataFrame:
+    """
+    Prepare categorized transactions for Tab 3 with override support.
+    """
+    df = categorized_df.copy().reset_index(drop=True)
+    if df.empty:
+        return df
+
+    if overrides_df is None:
+        overrides_df = load_overrides()
+    df = apply_overrides(df, overrides_df)
+
+    df["include"] = True
+    df["deduction_amount"] = df["amount"].abs()
+    df["tx_id"] = [f"TX-{i:04d}" for i in range(len(df))]
+    return df
+
+
+def summarize_explorer_df(
+    explorer_df: pd.DataFrame,
+    selected_categories: list[str],
+    selected_flows: list[str],
+) -> pd.DataFrame:
+    """
+    Filter explorer_df by chosen categories/flows, apply the 'include' toggle,
+    and return a summary table of totals by category.
+    """
+    if explorer_df.empty:
+        return pd.DataFrame(columns=["category", "included_count", "excluded_count", "deduction_total"])
+
+    mask = pd.Series(True, index=explorer_df.index)
+    if selected_categories:
+        mask &= explorer_df["category"].isin(selected_categories)
+    if selected_flows:
+        mask &= explorer_df["flow"].isin(selected_flows)
+
+    sub = explorer_df[mask]
+    if sub.empty:
+        return pd.DataFrame(columns=["category", "included_count", "excluded_count", "deduction_total"])
+
+    rows = []
+    for cat, grp in sub.groupby("category"):
+        inc = grp[grp["include"] == True]
+        exc = grp[grp["include"] == False]
+        rows.append({
+            "category": cat,
+            "included_count": len(inc),
+            "excluded_count": len(exc),
+            "deduction_total": round(float(inc["deduction_amount"].sum()), 2),
+        })
+
+    return pd.DataFrame(rows).sort_values("deduction_total", ascending=False)
+
+
+OVERRIDES_PATH = "manual_overrides.csv"
+
+
+def load_overrides(path: str = OVERRIDES_PATH) -> pd.DataFrame:
+    """Load manual overrides keyed by tx_id (date + amount + description hash)."""
+    cols = ["tx_key", "manual_category", "memo"]
+    if os.path.exists(path):
+        df = pd.read_csv(path)
+        for c in cols:
+            if c not in df.columns:
+                df[c] = ""
+        return df[cols].fillna("")
+    df = pd.DataFrame(columns=cols)
+    df.to_csv(path, index=False)
+    return df
+
+
+def save_overrides(df: pd.DataFrame, path: str = OVERRIDES_PATH) -> None:
+    df[["tx_key", "manual_category", "memo"]].fillna("").to_csv(path, index=False)
+
+
+def build_tx_key(df: pd.DataFrame) -> pd.Series:
+    """Stable key across re-categorizations: date + amount + description."""
+    return (
+        df["date"].astype(str).str.strip()
+        + "|"
+        + df["amount"].round(2).astype(str)
+        + "|"
+        + df["description"].astype(str).str.strip().str[:60]
+    )
+
+
+def apply_overrides(categorized_df: pd.DataFrame, overrides_df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Merge manual_category and memo into categorized_df by tx_key.
+    Adds columns: tx_key, auto_category, manual_category, memo, final_category.
+    final_category uses manual_category if non-empty, else auto_category.
+    """
+    df = categorized_df.copy().reset_index(drop=True)
+    if "tx_key" not in df.columns:
+        df["tx_key"] = build_tx_key(df)
+
+    df["auto_category"] = df["category"]
+
+    ov = overrides_df.copy().fillna("")
+    if not ov.empty:
+        ov = ov.drop_duplicates(subset=["tx_key"], keep="last")
+        df = df.merge(ov, on="tx_key", how="left")
+    else:
+        df["manual_category"] = ""
+        df["memo"] = ""
+
+    df["manual_category"] = df.get("manual_category", "").fillna("")
+    df["memo"] = df.get("memo", "").fillna("")
+    df["final_category"] = df.apply(
+        lambda r: r["manual_category"].strip() if str(r["manual_category"]).strip() else r["auto_category"],
+        axis=1,
+    )
+    return df
+
+BUDGET_PATH = "budget.csv"
+
+
+def load_budget(categories: list[str], path: str = BUDGET_PATH) -> pd.DataFrame:
+    """
+    Load budget.csv (category, budget) or initialize a blank/default budget
+    for all known categories.
+    """
+    if os.path.exists(path):
+        df = pd.read_csv(path)
+        if "category" not in df.columns:
+            df["category"] = ""
+        if "budget" not in df.columns:
+            df["budget"] = 0.0
+        df["budget"] = pd.to_numeric(df["budget"], errors="coerce").fillna(0.0)
+        # Ensure all current categories exist in the budget table
+        existing = set(df["category"].astype(str))
+        missing = [c for c in categories if c not in existing]
+        if missing:
+            extra = pd.DataFrame({"category": missing, "budget": 0.0})
+            df = pd.concat([df, extra], ignore_index=True)
+        return df[["category", "budget"]]
+    df = pd.DataFrame({"category": categories, "budget": 0.0})
+    df.to_csv(path, index=False)
+    return df
+
+
+def save_budget(df: pd.DataFrame, path: str = BUDGET_PATH) -> None:
+    df[["category", "budget"]].to_csv(path, index=False)
+
+
+def build_budget_vs_actual(
+    active_df: pd.DataFrame,
+    budget_df: pd.DataFrame,
+) -> pd.DataFrame:
+    """
+    Compare included deduction totals per final_category against budgets.
+    Returns columns: category, budget, actual_included, variance, variance_pct, status
+    """
+    cols = ["category", "budget", "actual_included", "variance", "variance_pct", "status"]
+    if active_df.empty:
+        return pd.DataFrame(columns=cols)
+
+    included = active_df[active_df["include"] == True]
+    actual_by_cat = (
+        included.groupby("final_category")["deduction_amount"]
+        .sum()
+        .round(2)
+        .to_dict()
+    )
+
+    rows = []
+    for _, brow in budget_df.iterrows():
+        cat = str(brow["category"])
+        budget = float(brow["budget"] or 0.0)
+        actual = float(actual_by_cat.get(cat, 0.0))
+        variance = round(budget - actual, 2)
+        if budget > 0:
+            variance_pct = round((variance / budget) * 100, 1)
+            if actual > budget:
+                status = "OVER BUDGET"
+            elif actual >= budget * 0.9:
+                status = "NEAR LIMIT"
+            else:
+                status = "UNDER"
+        else:
+            variance_pct = None
+            status = "NO BUDGET" if actual > 0 else "—"
+
+        rows.append({
+            "category": cat,
+            "budget": round(budget, 2),
+            "actual_included": round(actual, 2),
+            "variance": variance,
+            "variance_pct": variance_pct,
+            "status": status,
+        })
+
+    return pd.DataFrame(rows, columns=cols)

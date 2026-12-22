@@ -12,3 +12,7 @@ exception_report.xlsx
 .DS_Store
 Thumbs.db
 .vscode/
+audit_log.csv
+backups/
+manual_overrides.csv
+budget.csv
