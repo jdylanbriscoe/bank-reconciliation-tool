@@ -12,6 +12,7 @@ from reconcile import (
     append_to_master_ledger,
     backup_ledger_file,
     build_reconciliation_proof,
+    build_two_sided_reconciliation,
     can_undo_last_append,
     classify_exceptions,
     detect_anomalies,
@@ -81,6 +82,14 @@ with tab_recon:
             f"Use local '{MASTER_LEDGER_PATH}' if no upload", value=True, key="recon_use_local"
         )
 
+        opening_book_balance = st.number_input(
+            "Opening Book Balance (for two-sided reconciliation)",
+            value=0.0,
+            step=100.0,
+            format="%.2f",
+            key="opening_book_balance",
+        )
+
     def parse_uploaded_pdf(uploaded_file) -> pd.DataFrame:
         with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
             tmp.write(uploaded_file.getvalue())
@@ -144,6 +153,23 @@ with tab_recon:
                     ub, ul, earliest_bank_date=earliest_bank_date
                 )
 
+                # Merge updated status/cleared_date back into full ledger and persist
+                cleared_lookup = ledger_m.set_index("ref_id")[["status", "cleared_date"]]
+                if "status" not in ledger_df.columns:
+                    ledger_df["status"] = "UNRECONCILED"
+                if "cleared_date" not in ledger_df.columns:
+                    ledger_df["cleared_date"] = ""
+
+                for col in ["status", "cleared_date"]:
+                    ledger_df[col] = ledger_df.apply(
+                        lambda r: cleared_lookup.at[r["ref_id"], col]
+                        if r["ref_id"] in cleared_lookup.index and pd.notna(cleared_lookup.at[r["ref_id"], col])
+                        else r[col],
+                        axis=1,
+                    )
+
+                ledger_df.to_csv(MASTER_LEDGER_PATH, index=False)
+
                 results.update({
                     "ledger_filtered": ledger_filtered,
                     "bank_m": bank_m,
@@ -203,6 +229,21 @@ with tab_recon:
                     st.success("Proof of Reconciliation ties out (Difference = $0.00).")
                 else:
                     st.warning(f"Proof does not tie out: Difference = ${diff_val:,.2f}")
+
+            two_sided_df = build_two_sided_reconciliation(
+                bank_raw, ledger_df, classified, opening_book_balance=opening_book_balance
+            )
+            if not two_sided_df.empty:
+                st.markdown("### Two-Sided Bank Reconciliation")
+                st.dataframe(two_sided_df, use_container_width=True)
+                unexplained_row = two_sided_df[two_sided_df["side"] == "Summary"]
+                if not unexplained_row.empty:
+                    unexplained = float(unexplained_row["amount"].iloc[0])
+                    if abs(unexplained) < 0.01:
+                        st.success("Two-sided reconciliation ties out (Unexplained Difference = $0.00).")
+                    else:
+                        st.warning(f"Two-sided reconciliation has unexplained difference: ${unexplained:,.2f}")
+
 
             st.markdown("### Classified Exceptions")
             if classified.empty:
@@ -380,6 +421,7 @@ with tab_recon:
                     "amount": bank["bank_amount"],
                     "description": bank["description"].str[:80],
                     "status": "CLEARED",
+                    "cleared_date": bank["posted_date"],
                 })
                 new_ledger.to_csv(MASTER_LEDGER_PATH, index=False)
                 log_action(
@@ -979,7 +1021,7 @@ with tab_batch:
                     working_ledger = None
 
                 # Backup original ledger before batch run if it exists
-                if working_ledger is not None:
+                if os.path.exists(MASTER_LEDGER_PATH):
                     batch_backup = backup_ledger_file(MASTER_LEDGER_PATH)
 
                 batch_summaries = []
@@ -1001,6 +1043,7 @@ with tab_batch:
                             "amount": bank["bank_amount"],
                             "description": bank["description"].str[:80],
                             "status": "CLEARED",
+                            "cleared_date": bank["posted_date"],
                         })
                         working_ledger.to_csv(MASTER_LEDGER_PATH, index=False)
                         log_action(
@@ -1039,6 +1082,16 @@ with tab_batch:
                     classified = classify_exceptions(
                         ub, ul, earliest_bank_date=earliest_bank_date
                     )
+                    # Persist cleared status, even when nothing gets appended
+                    lookup = ledger_m.set_index("ref_id")
+                    for col in ["status", "cleared_date"]:
+                        if col not in working_ledger.columns:
+                            working_ledger[col] = ""
+                        working_ledger[col] = (
+                            working_ledger["ref_id"].map(lookup[col])
+                            .fillna(working_ledger[col])
+                        )
+                    working_ledger.to_csv(MASTER_LEDGER_PATH, index=False)
                     missing_in_ledger = (
                         classified[classified["type"] == "MISSING_IN_LEDGER"]
                         if not classified.empty and "type" in classified.columns

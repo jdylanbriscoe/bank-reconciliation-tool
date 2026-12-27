@@ -13,11 +13,11 @@ month1 = [
     ("01-10-26", "01-10-26", "+", 500.00, "CLIENT PAYMENT ACH 8821", 1334.50),
 ]
 
-# Synthetic Month 2 transactions (overlapping last day + new month)
+# Synthetic Month 2 transactions (outstanding check #1042 clears here)
 month2 = [
-    ("01-10-26", "01-10-26", "+", 500.00, "CLIENT PAYMENT ACH 8821", None),
-    ("01-18-26", "01-18-26", "-", 64.20, "SOFTWARE SUBSCRIPTION RENEWAL", 1270.30),
-    ("01-22-26", "01-22-26", "+", 750.00, "CLIENT PAYMENT ACH 9012", 2020.30),
+    ("01-16-26", "01-16-26", "-", 250.00, "CHECK 1042 OFFICE SUPPLIES", 1084.50),
+    ("01-18-26", "01-18-26", "-", 64.20, "SOFTWARE SUBSCRIPTION RENEWAL", 1020.30),
+    ("01-22-26", "01-22-26", "+", 750.00, "CLIENT PAYMENT ACH 9012", 1770.30),
 ]
 
 
@@ -62,7 +62,7 @@ def build_pdf(path, rows, starting_balance=1000.00, account_name="Sample Busines
 
 
 build_pdf(os.path.join(OUT_DIR, "sample_statement_1.pdf"), month1, starting_balance=1000.00)
-build_pdf(os.path.join(OUT_DIR, "sample_statement_2.pdf"), month2, starting_balance=834.50)
+build_pdf(os.path.join(OUT_DIR, "sample_statement_2.pdf"), month2, starting_balance=1334.50)
 
 
 def ledger_from_rows(rows):
@@ -70,12 +70,37 @@ def ledger_from_rows(rows):
         {
             "ref_id": f"LEDGER-{i:04d}",
             "date": posted,
-            "amount": amt if sign == "-" else -amt,
+            "amount": -amt if sign == "-" else amt,
             "description": desc[:80],
+            "status": "CLEARED",
+            "cleared_date": posted,
         }
         for i, (posted, eff, sign, amt, desc, _) in enumerate(rows)
     ])
 
 
-ledger_from_rows(month1).to_csv(os.path.join(OUT_DIR, "sample_ledger.csv"), index=False)
-print(f"Wrote {OUT_DIR}/sample_ledger.csv")
+ledger_m1 = ledger_from_rows(month1)
+
+# Add 2 book items that have not yet cleared the bank statement
+outstanding_items = pd.DataFrame([
+    {
+        "ref_id": f"LEDGER-{len(ledger_m1):04d}",
+        "date": "01-09-26",
+        "amount": -250.00,
+        "description": "OUTSTANDING CHECK #1042 - OFFICE SUPPLIES",
+        "status": "UNRECONCILED",
+        "cleared_date": "",
+    },
+    {
+        "ref_id": f"LEDGER-{len(ledger_m1) + 1:04d}",
+        "date": "01-10-26",
+        "amount": 150.00,
+        "description": "DEPOSIT IN TRANSIT - CLIENT PAYMENT",
+        "status": "UNRECONCILED",
+        "cleared_date": "",
+    },
+])
+
+ledger_m1 = pd.concat([ledger_m1, outstanding_items], ignore_index=True)
+ledger_m1.to_csv(os.path.join(OUT_DIR, "sample_ledger.csv"), index=False)
+print(f"Wrote {OUT_DIR}/sample_ledger.csv ({len(ledger_m1)} rows incl. 2 outstanding items)")
