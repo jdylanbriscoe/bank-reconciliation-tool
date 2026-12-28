@@ -12,7 +12,8 @@ from theme_switcher import THEME_PRESETS, inject_theme
 from theme_switcher import render_theme_switcher
 from parse_statement import parse_page_lines, verify_running_balance
 from review_ui import render_review, opening_balance_input
-from report import load_settings
+from report import load_settings, save_settings
+from demo import load_month, reset_demo
 from exceptions import load_exceptions
 from reconcile import (
     append_to_master_ledger,
@@ -46,7 +47,7 @@ from categorize_ledger import (
 )
 
 st.set_page_config(page_title="Bank Reconciliation & Ledger Tool", layout="wide")
-st.title("Bank Statement Parser, Reconciliation & Ledger Analyzer")
+st.title("Bank Reconciliation")
 render_theme_switcher()
 
 # --- Initialize theme state BEFORE using it ---
@@ -117,122 +118,143 @@ tab_recon, tab_analyze, tab_explorer, tab_batch = st.tabs(
 # TAB 1: BANK RECONCILIATION
 # ============================================================
 with tab_recon:
-    st.caption(
-        "Upload a bank statement PDF (required) and optionally a master ledger CSV. "
-        "After reconciliation, append new transactions to keep your master ledger growing month over month."
-    )
+    demo_cols = st.columns(4)
+    for _idx in (1, 2, 3):
+        if demo_cols[_idx-1].button(f"Load Month {_idx}", key=f"demo_month_{_idx}"):
+            st.session_state["demo_pdf_bytes"] = load_month(_idx)
+            st.session_state["demo_month"] = _idx
+            save_settings({**load_settings(), "opening_book_balance": 1000.0})
+            st.session_state["demo_opening_balance"] = 1000.0
+            st.rerun()
+    if demo_cols[3].button("Reset Demo", key="demo_reset"):
+        reset_demo()
+        st.session_state.results = None
+        st.session_state.pop("demo_pdf_bytes", None)
+        st.rerun()
 
-    col1, col2 = st.columns(2)
-    with col1:
-        st.subheader("1. Bank Statement PDF (required)")
-        pdf_file = st.file_uploader("Upload bank statement PDF", type=["pdf"], key="recon_pdf")
-
-    with col2:
-        st.subheader("2. Master Ledger CSV")
-        ledger_file = st.file_uploader(
-            "Upload ledger CSV (or use existing internal_ledger.csv)",
-            type=["csv"],
-            key="recon_ledger",
+    with st.expander("Load statement / ledger files", expanded=st.session_state.results is None):
+        st.caption(
+            "Upload a bank statement PDF (required) and optionally a master ledger CSV. "
+            "After reconciliation, append new transactions to keep your master ledger growing month over month."
         )
-        use_local = st.checkbox(
-            f"Use local '{MASTER_LEDGER_PATH}' if no upload", value=True, key="recon_use_local"
-        )
 
-        opening_book_balance = opening_balance_input()
+        col1, col2 = st.columns(2)
+        with col1:
+            st.subheader("1. Bank Statement PDF (required)")
+            pdf_file = st.file_uploader("Upload bank statement PDF", type=["pdf"], key="recon_pdf")
 
-    def parse_uploaded_pdf(uploaded_file) -> pd.DataFrame:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
-            tmp.write(uploaded_file.getvalue())
-            tmp_path = tmp.name
-        try:
-            all_transactions = []
-            with pdfplumber.open(tmp_path) as pdf:
-                for page in pdf.pages:
-                    lines = page.extract_text().split("\n")
-                    all_transactions.extend(parse_page_lines(lines))
-            return pd.DataFrame(all_transactions)
-        finally:
-            os.unlink(tmp_path)
+        with col2:
+            st.subheader("2. Master Ledger CSV")
+            ledger_file = st.file_uploader(
+                "Upload ledger CSV (or use existing internal_ledger.csv)",
+                type=["csv"],
+                key="recon_ledger",
+            )
+            use_local = st.checkbox(
+                f"Use local '{MASTER_LEDGER_PATH}' if no upload", value=True, key="recon_use_local"
+            )
 
-    def get_ledger(ledger_file, use_local):
-        if ledger_file is not None:
-            return pd.read_csv(io.BytesIO(ledger_file.getvalue()))
-        if use_local and os.path.exists(MASTER_LEDGER_PATH):
-            return pd.read_csv(MASTER_LEDGER_PATH)
-        return None
+            opening_book_balance = opening_balance_input()
+            if "demo_opening_balance" in st.session_state:
+                opening_book_balance = float(st.session_state["demo_opening_balance"])
 
-    if pdf_file:
-        if st.button("Run Reconciliation", type="primary", key="btn_run_recon"):
-            with st.spinner("Parsing bank statement PDF..."):
-                bank_raw = parse_uploaded_pdf(pdf_file)
+        def parse_uploaded_pdf(uploaded_file) -> pd.DataFrame:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+                tmp.write(uploaded_file.getvalue())
+                tmp_path = tmp.name
+            try:
+                all_transactions = []
+                with pdfplumber.open(tmp_path) as pdf:
+                    for page in pdf.pages:
+                        lines = page.extract_text().split("\n")
+                        all_transactions.extend(parse_page_lines(lines))
+                return pd.DataFrame(all_transactions)
+            finally:
+                os.unlink(tmp_path)
 
-            with st.spinner("Verifying running balances..."):
-                discrepancies = verify_running_balance(bank_raw)
+        def get_ledger(ledger_file, use_local):
+            if ledger_file is not None:
+                return pd.read_csv(io.BytesIO(ledger_file.getvalue()))
+            if use_local and os.path.exists(MASTER_LEDGER_PATH):
+                return pd.read_csv(MASTER_LEDGER_PATH)
+            return None
 
-            ledger_df = get_ledger(ledger_file, use_local)
-            if ledger_df is not None and "status" not in ledger_df.columns:
-                ledger_df["status"] = "UNRECONCILED"
+        if pdf_file or st.session_state.get("demo_pdf_bytes"):
+            _run_demo = bool(st.session_state.get("demo_pdf_bytes"))
+            if _run_demo or st.button("Run Reconciliation", type="primary", key="btn_run_recon"):
+                with st.spinner("Parsing bank statement PDF..."):
+                    bank_raw = parse_uploaded_pdf(io.BytesIO(st.session_state.pop("demo_pdf_bytes"))) if _run_demo else parse_uploaded_pdf(pdf_file)
 
-            results = {
-                "bank_raw": bank_raw,
-                "discrepancies": discrepancies,
-                "ledger_df": ledger_df,
-                "ledger_filtered": None,
-                "bank_m": None,
-                "ledger_m": None,
-                "ub": None,
-                "ul": None,
-                "classified": None,
-            }
+                with st.spinner("Verifying running balances..."):
+                    discrepancies = verify_running_balance(bank_raw)
 
-            if ledger_df is not None:
-                bank = load_bank_df(bank_raw)
-                ledger_filtered = filter_ledger_by_bank_dates(ledger_df, bank, buffer_days=5)
-                bank_m, ledger_m, ub, ul = reconcile(
-                    bank, ledger_filtered, date_tolerance_days=4
-                )
-                earliest_bank_date = (
-                    min(
-                        (datetime.strptime(d, "%m-%d-%y") for d in bank_raw["posted_date"]),
-                        default=None,
-                    )
-                    if not bank_raw.empty
-                    else None
-                )
-                classified = classify_exceptions(
-                    ub, ul, earliest_bank_date=earliest_bank_date
-                )
-
-                # Merge updated status/cleared_date back into full ledger and persist
-                for _c in ["status", "cleared_date"]:
-                    if _c not in ledger_m.columns:
-                        ledger_m[_c] = "" if _c == "cleared_date" else "UNRECONCILED"
-                cleared_lookup = ledger_m.set_index("ref_id")[["status", "cleared_date"]]
-                if "status" not in ledger_df.columns:
+                ledger_df = (pd.read_csv(MASTER_LEDGER_PATH) if _run_demo and os.path.exists(MASTER_LEDGER_PATH)
+                             else get_ledger(None, True) if st.session_state.get("results") is not None and os.path.exists(MASTER_LEDGER_PATH)
+                             else get_ledger(ledger_file, use_local))
+                if ledger_df is not None and "status" not in ledger_df.columns:
                     ledger_df["status"] = "UNRECONCILED"
-                if "cleared_date" not in ledger_df.columns:
-                    ledger_df["cleared_date"] = ""
 
-                for col in ["status", "cleared_date"]:
-                    ledger_df[col] = ledger_df.apply(
-                        lambda r: cleared_lookup.at[r["ref_id"], col]
-                        if r["ref_id"] in cleared_lookup.index and pd.notna(cleared_lookup.at[r["ref_id"], col])
-                        else r[col],
-                        axis=1,
+                results = {
+                    "bank_raw": bank_raw,
+                    "discrepancies": discrepancies,
+                    "ledger_df": ledger_df,
+                    "ledger_filtered": None,
+                    "bank_m": None,
+                    "ledger_m": None,
+                    "ub": None,
+                    "ul": None,
+                    "classified": None,
+                }
+
+                if ledger_df is not None:
+                    bank = load_bank_df(bank_raw)
+                    ledger_filtered = filter_ledger_by_bank_dates(ledger_df, bank, buffer_days=5)
+                    bank_m, ledger_m, ub, ul = reconcile(
+                        bank, ledger_filtered, date_tolerance_days=4
+                    )
+                    earliest_bank_date = (
+                        min(
+                            (datetime.strptime(d, "%m-%d-%y") for d in bank_raw["posted_date"]),
+                            default=None,
+                        )
+                        if not bank_raw.empty
+                        else None
+                    )
+                    classified = classify_exceptions(
+                        ub, ul, earliest_bank_date=earliest_bank_date
                     )
 
-                ledger_df.to_csv(MASTER_LEDGER_PATH, index=False)
+                    # Merge updated status/cleared_date back into full ledger and persist
+                    for _c in ["status", "cleared_date"]:
+                        if _c not in ledger_m.columns:
+                            ledger_m[_c] = "" if _c == "cleared_date" else "UNRECONCILED"
+                    cleared_lookup = ledger_m.set_index("ref_id")[["status", "cleared_date"]]
+                    if "status" not in ledger_df.columns:
+                        ledger_df["status"] = "UNRECONCILED"
+                    if "cleared_date" not in ledger_df.columns:
+                        ledger_df["cleared_date"] = ""
 
-                results.update({
-                    "ledger_filtered": ledger_filtered,
-                    "bank_m": bank_m,
-                    "ledger_m": ledger_m,
-                    "ub": ub,
-                    "ul": ul,
-                    "classified": classified,
-                })
+                    for col in ["status", "cleared_date"]:
+                        ledger_df[col] = ledger_df.apply(
+                            lambda r: cleared_lookup.at[r["ref_id"], col]
+                            if r["ref_id"] in cleared_lookup.index and pd.notna(cleared_lookup.at[r["ref_id"], col])
+                            else r[col],
+                            axis=1,
+                        )
 
-            st.session_state.results = results
+                    ledger_df.to_csv(MASTER_LEDGER_PATH, index=False)
+
+                    results.update({
+                        "ledger_filtered": ledger_filtered,
+                        "bank_m": bank_m,
+                        "ledger_m": ledger_m,
+                        "ub": ub,
+                        "ul": ul,
+                        "classified": classified,
+                    })
+
+                st.session_state.results = results
+            st.rerun()
 
     res = st.session_state.results
 
@@ -260,17 +282,6 @@ with tab_recon:
 
             st.info(
                 f"Ledger rows in statement date window: {len(ledger_filtered)} / {len(ledger_df)} total"
-            )
-
-            st.markdown("### Reconciliation Summary")
-            c1, c2 = st.columns(2)
-            c1.metric(
-                "Matched bank transactions",
-                f"{bank_m['matched'].sum()} / {len(bank_m)}",
-            )
-            c2.metric(
-                "Matched ledger entries",
-                f"{ledger_m['matched'].sum()} / {len(ledger_filtered)}",
             )
 
             proof_df = build_reconciliation_proof(bank_raw, bank_m)

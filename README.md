@@ -13,7 +13,7 @@ A Python + Streamlit toolkit that parses bank statement PDFs, verifies running-b
 ### Transaction & Deduction Explorer Tab
 ![Transaction & Deduction Explorer UI](screenshot_explorer.png)
 
-### Batch PDF Reconciliation Tab
+### Batch PDF Reconciliation (direct mode)
 ![Batch PDF Reconciliation UI](screenshot_batch.png)
 
 ## Features
@@ -89,7 +89,17 @@ Use the four tabs:
 1. **Bank Reconciliation**: Set Account name and **Opening Book Balance** (`$1,000.00` for demo data), upload a statement PDF and ledger CSV, run reconciliation, review dispositions in the **Exception Review Queue**, post approved entries, and download `reconciliation_package.xlsx` or `exception_report.xlsx`.
 2. **Ledger Analyzer**: Edit category rules, run categorization, and view category summaries.
 3. **Transaction & Deduction Explorer**: Filter by date/category/flow, uncheck personal items, set manual overrides/memos, run anomaly checks, compare budgets vs. actuals, and build the full close package.
-4. **Batch PDF Reconciliation**: Upload multiple PDFs to process statements chronologically in one run.
+4. **Batch PDF Reconciliation (direct mode)**: Upload multiple PDFs to process statements chronologically; this path does not use the interactive review queue.
+
+## Controls
+
+| Risk | Control | Test |
+|---|---|---|
+| Income incorrectly expensed | Rule flow drives revenue credit mapping; interest/dividends use Interest & Dividends Revenue | `tests/test_upgrades.py::test_journal_mapping` |
+| Bank fee omitted from books | Fee/interest exceptions default to Post entry | Review queue default-disposition regression |
+| Posting after close | Closed YYYY-MM period blocks posting until reopened with a logged reason | `tests/test_upgrades.py::test_period_close_lock` |
+| Unbalanced or untraceable journal | JE register and workbook include debit/credit accounts and JE number | `tests/test_upgrades.py` |
+| Incorrect month roll-forward | Persisted ledger and opening balance support sequential statements | `tests/test_rollforward.py` |
 
 ## Demo Data
 
@@ -119,3 +129,13 @@ To test in the UI (Tab 1):
 - Batch tab uses direct reconciliation (optional auto-append) and does not route items through the interactive review queue.
 - App currently handles one account at a time; multi-account internal transfer detection is a next step.
 - Future improvements: support multiple bank layouts via coordinate-based parsing, SQLite persistence, and richer 1099/vendor grouping.
+## Verification
+
+```powershell
+python -m pip install -r requirements.txt
+python tests/test_rollforward.py
+python tests/test_upgrades.py
+python -m streamlit run app.py
+```
+
+Open `http://localhost:8501` and verify Tab 1 demo buttons, review queue, JE Register, close schedule, and the single `BankRec_<Account>_<YYYY-MM>.xlsx` export. `periods.csv.schema.md` documents the generated close-register schema.

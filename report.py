@@ -12,8 +12,11 @@ SETTINGS = "account_settings.json"
 def load_settings(path=SETTINGS):
     if os.path.exists(path):
         with open(path) as f:
-            return json.load(f)
-    return {"account": "Sample Business Checking", "opening_book_balance": None}
+            settings = json.load(f)
+        settings.setdefault("preparer", "")
+        settings.setdefault("reviewer", "")
+        return settings
+    return {"account": "Sample Business Checking", "opening_book_balance": None, "preparer": "", "reviewer": ""}
 
 
 def save_settings(settings, path=SETTINGS):
@@ -21,7 +24,7 @@ def save_settings(settings, path=SETTINGS):
         json.dump(settings, f, indent=2)
 
 
-def build_package(bank_raw, ledger, classified, saved, opening, account, preparer="", reviewer=""):
+def build_package(bank_raw, ledger, classified, saved, opening, account, preparer="", reviewer="", journal_entries=None):
     ending, book, items = rec_items(bank_raw, ledger, classified, saved)
     dates = sorted(parse_date(d) for d in bank_raw["posted_date"])
     notes = dict(zip(saved["key"], zip(saved["disposition"], saved["note"])))
@@ -107,6 +110,24 @@ def build_package(bank_raw, ledger, classified, saved, opening, account, prepare
     ws.page_setup.orientation = "landscape"
     ws.sheet_properties.pageSetUpPr.fitToPage = True
     ws.page_setup.fitToWidth = ws.page_setup.fitToHeight = 1
+    je = wb.create_sheet("Journal Entries")
+    je.append(["JE Number", "Date", "Memo", "Debit Account", "Credit Account", "Amount", "Debit = Credit"])
+    if journal_entries is not None and len(journal_entries):
+        jdf = journal_entries.copy()
+        for i, (_, jr) in enumerate(jdf.iterrows(), 1):
+            je.append([jr.get("je_number", f"JE-{dates[-1]:%Y-%m}-{i:03d}"), jr.get("date", ""),
+                       jr.get("memo", ""), jr.get("debit_account", ""), jr.get("credit_account", ""),
+                       float(jr.get("amount", 0)), "YES"])
+    exc = wb.create_sheet("Exceptions")
+    exc.append(list(saved.columns))
+    for row in saved.itertuples(index=False, name=None):
+        exc.append(list(row))
+    for sh in (je, exc):
+        sh.freeze_panes = "A2"
+        sh.auto_filter.ref = sh.dimensions
+        for col in sh.columns:
+            letter = col[0].column_letter
+            sh.column_dimensions[letter].width = min(42, max(12, max(len(str(c.value or "")) for c in col) + 2))
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()

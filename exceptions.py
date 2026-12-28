@@ -39,7 +39,10 @@ def build_queue(classified, as_of, path=PATH):
         key = bank_key(date, r["bank_amount"], r["description"]) if on_bank else f"L|{r['ledger_ref']}"
         amount = r["diff"] if r["type"] == "AMOUNT_MISMATCH" else r["bank_amount"] if on_bank else r["ledger_amount"]
         days = (parse_date(as_of) - parse_date(date)).days
-        default = "OUTSTANDING" if "OUTSTANDING" in ALLOWED[r["type"]] else "INVESTIGATE"
+        default = "INVESTIGATE"
+        if r["type"] == "MISSING_IN_LEDGER" and any(k in str(r["description"]).lower() for k in
+                ("fee", "interest", "dividend", "service charge", "overdraft")):
+            default = "POST_TO_LEDGER"
         old = saved.loc[key] if key in saved.index else None
         rows.append([key, r["type"], date, days, age_bucket(days), float(amount),
                      r["ledger_ref"] if pd.notna(r["ledger_ref"]) else "",
@@ -74,11 +77,22 @@ def propose_entries(queue, rules):
     cols = ["key", "date", "memo", "debit_account", "credit_account", "amount"]
     if post.empty:
         return pd.DataFrame(columns=cols)
-    cats = categorize_transactions(post[["description", "amount"]], rules)["category"]
+    categorized = categorize_transactions(post[["description", "amount"]], rules)
+    cats = categorized["category"]
+    flow_by_category = {}
+    if rules is not None and len(rules) and "flow" in rules.columns:
+        flow_by_category = rules.drop_duplicates("category").set_index("category")["flow"].to_dict()
     rows = []
     for (_, r), cat in zip(post.iterrows(), cats):
-        other = ACCOUNTS.get(cat, f"{cat} Expense")
-        debit, credit = ("Cash", other) if r["amount"] > 0 else (other, "Cash")
+        flow = str(flow_by_category.get(cat, "")).lower()
+        if flow == "income" or "interest" in str(cat).lower() or "dividend" in str(cat).lower():
+            revenue = "Interest & Dividends Revenue" if "interest" in str(cat).lower() or "dividend" in str(cat).lower() else f"{cat} Revenue"
+            debit, credit = ("Cash", revenue) if r["amount"] > 0 else (revenue, "Cash")
+        elif flow == "transfer" or "transfer" in str(cat).lower():
+            debit, credit = ("Cash", "Transfer Clearing") if r["amount"] > 0 else ("Transfer Clearing", "Cash")
+        else:
+            other = ACCOUNTS.get(cat, f"{cat} Expense")
+            debit, credit = (other, "Cash") if r["amount"] < 0 else ("Cash", other)
         rows.append([r["key"], r["txn_date"], r["description"], debit, credit, abs(round(r["amount"], 2))])
     return pd.DataFrame(rows, columns=cols)
 
