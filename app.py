@@ -7,7 +7,13 @@ import pandas as pd
 import pdfplumber
 import streamlit as st
 
+from theme_switcher import THEME_PRESETS, inject_theme
+
+from theme_switcher import render_theme_switcher
 from parse_statement import parse_page_lines, verify_running_balance
+from review_ui import render_review, opening_balance_input
+from report import load_settings
+from exceptions import load_exceptions
 from reconcile import (
     append_to_master_ledger,
     backup_ledger_file,
@@ -41,13 +47,63 @@ from categorize_ledger import (
 
 st.set_page_config(page_title="Bank Reconciliation & Ledger Tool", layout="wide")
 st.title("Bank Statement Parser, Reconciliation & Ledger Analyzer")
+render_theme_switcher()
+
+# --- Initialize theme state BEFORE using it ---
+if "theme_name" not in st.session_state:
+    st.session_state["theme_name"] = "Navy Financial"
+
+
 
 MASTER_LEDGER_PATH = "internal_ledger.csv"
+
+with st.sidebar:
+    st.header("Account Settings")
+    _settings = load_settings()
+    st.write(f"**Account:** {_settings.get('account') or 'Operating Checking'}")
+    _ob = _settings.get("opening_book_balance")
+    st.write(f"**Opening Book Balance:** {'Not set' if _ob is None else f'${_ob:,.2f}'}")
+    st.caption("Edit account settings inside Tab 1 -> 'Account settings'.")
+    st.divider()
+    st.header("Local Files")
+    ledger_exists = os.path.exists(MASTER_LEDGER_PATH)
+    st.write(f"Master ledger: `{MASTER_LEDGER_PATH}`")
+    st.write("Status: " + ("Found" if ledger_exists else "Not created yet"))
+    if ledger_exists:
+        try:
+            _ldf = pd.read_csv(MASTER_LEDGER_PATH)
+            st.caption(f"Rows: {len(_ldf)}")
+        except Exception:
+            pass
+
+
+if "theme_name" not in st.session_state:
+    st.session_state["theme_name"] = "Navy Financial"
 
 if "results" not in st.session_state:
     st.session_state.results = None
 if "rules_df" not in st.session_state:
     st.session_state.rules_df = load_or_create_rules(DEFAULT_RULES_PATH)
+
+st.caption(
+    "Bank convention: outflows (-) negative, inflows (+) positive. "
+    "Opening Book Balance = balance before the first ledger entry."
+)
+
+res_top = st.session_state.get("results")
+if res_top is not None and res_top.get("classified") is not None:
+    _class = res_top["classified"]
+    _open_cnt = 0 if _class.empty else len(_class)
+    _proof = build_reconciliation_proof(
+        res_top["bank_raw"], res_top["bank_m"]
+    ) if res_top.get("bank_raw") is not None and res_top.get("bank_m") is not None else pd.DataFrame()
+    _diff = float(_proof.iloc[-1]["amount"]) if not _proof.empty else 0.0
+    _banner = "PASS (Diff $0.00)" if abs(_diff) < 0.01 else f"NEEDS REVIEW (Diff ${_diff:,.2f})"
+    s1, s2, s3, s4 = st.columns(4)
+    s1.metric("Reconciliation Status", _banner)
+    s2.metric("Open Exceptions", _open_cnt)
+    s3.metric("Statement Tx", len(res_top["bank_raw"]) if res_top.get("bank_raw") is not None else 0)
+    s4.metric("Ledger Rows", len(res_top["ledger_df"]) if res_top.get("ledger_df") is not None else 0)
 
 tab_recon, tab_analyze, tab_explorer, tab_batch = st.tabs(
     [
@@ -82,13 +138,7 @@ with tab_recon:
             f"Use local '{MASTER_LEDGER_PATH}' if no upload", value=True, key="recon_use_local"
         )
 
-        opening_book_balance = st.number_input(
-            "Opening Book Balance (for two-sided reconciliation)",
-            value=0.0,
-            step=100.0,
-            format="%.2f",
-            key="opening_book_balance",
-        )
+        opening_book_balance = opening_balance_input()
 
     def parse_uploaded_pdf(uploaded_file) -> pd.DataFrame:
         with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
@@ -154,6 +204,9 @@ with tab_recon:
                 )
 
                 # Merge updated status/cleared_date back into full ledger and persist
+                for _c in ["status", "cleared_date"]:
+                    if _c not in ledger_m.columns:
+                        ledger_m[_c] = "" if _c == "cleared_date" else "UNRECONCILED"
                 cleared_lookup = ledger_m.set_index("ref_id")[["status", "cleared_date"]]
                 if "status" not in ledger_df.columns:
                     ledger_df["status"] = "UNRECONCILED"
@@ -221,40 +274,71 @@ with tab_recon:
             )
 
             proof_df = build_reconciliation_proof(bank_raw, bank_m)
-            if not proof_df.empty:
-                st.markdown("### Proof of Reconciliation")
-                st.dataframe(proof_df, use_container_width=True)
-                diff_val = proof_df.iloc[-1]["amount"]
-                if abs(diff_val) < 0.01:
-                    st.success("Proof of Reconciliation ties out (Difference = $0.00).")
-                else:
-                    st.warning(f"Proof does not tie out: Difference = ${diff_val:,.2f}")
-
             two_sided_df = build_two_sided_reconciliation(
-                bank_raw, ledger_df, classified, opening_book_balance=opening_book_balance
+                bank_raw,
+                pd.read_csv(MASTER_LEDGER_PATH) if os.path.exists(MASTER_LEDGER_PATH) else ledger_df,
+                classified,
+                opening_book_balance=opening_book_balance,
+                saved=load_exceptions(),
             )
+
+            # --- Executive Summary Metrics (always visible) ---
+            adj_bank = adj_book = unexplained = 0.0
             if not two_sided_df.empty:
-                st.markdown("### Two-Sided Bank Reconciliation")
-                st.dataframe(two_sided_df, use_container_width=True)
-                unexplained_row = two_sided_df[two_sided_df["side"] == "Summary"]
-                if not unexplained_row.empty:
-                    unexplained = float(unexplained_row["amount"].iloc[0])
-                    if abs(unexplained) < 0.01:
-                        st.success("Two-sided reconciliation ties out (Unexplained Difference = $0.00).")
-                    else:
-                        st.warning(f"Two-sided reconciliation has unexplained difference: ${unexplained:,.2f}")
+                _ab = two_sided_df[two_sided_df["line"] == "= Adjusted Bank Balance"]
+                _abk = two_sided_df[two_sided_df["line"] == "= Adjusted Book Balance"]
+                _un = two_sided_df[two_sided_df["side"] == "Summary"]
+                if not _ab.empty:
+                    adj_bank = float(_ab["amount"].iloc[0])
+                if not _abk.empty:
+                    adj_book = float(_abk["amount"].iloc[0])
+                if not _un.empty:
+                    unexplained = float(_un["amount"].iloc[0])
 
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Matched Bank Tx", f"{bank_m['matched'].sum()} / {len(bank_m)}")
+            m2.metric("Matched Ledger Entries", f"{ledger_m['matched'].sum()} / {len(ledger_filtered)}")
+            m3.metric("Adjusted Bank / Book", f"${adj_bank:,.2f} / ${adj_book:,.2f}")
+            m4.metric("Unexplained Diff", f"${unexplained:,.2f}")
 
-            st.markdown("### Classified Exceptions")
-            if classified.empty:
-                st.info("No exceptions found. Everything reconciles.")
+            if abs(unexplained) < 0.01:
+                st.success("Two-sided reconciliation ties out (Unexplained Difference = $0.00).")
             else:
-                st.dataframe(classified, use_container_width=True)
+                st.warning(f"Two-sided reconciliation has unexplained difference: ${unexplained:,.2f}")
 
-            with st.expander("Unmatched bank transactions"):
-                st.dataframe(ub, use_container_width=True)
-            with st.expander("Unmatched ledger entries"):
-                st.dataframe(ul, use_container_width=True)
+            # --- Exception Review Queue (main action area near top) ---
+            render_review(st.session_state.results, opening_book_balance)
+
+
+            # --- Proof & Two-Sided Detail (collapsed by default) ---
+            if not proof_df.empty:
+                with st.expander("Proof of Reconciliation (statement arithmetic detail)", expanded=False):
+                    st.dataframe(
+                        proof_df.style.format({"amount": "${:,.2f}"}, na_rep="—"),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+                    diff_val = proof_df.iloc[-1]["amount"]
+                    if abs(diff_val) < 0.01:
+                        st.success("Proof of Reconciliation ties out (Difference = $0.00).")
+                    else:
+                        st.warning(f"Proof does not tie out: Difference = ${diff_val:,.2f}")
+
+            if not two_sided_df.empty:
+                with st.expander("Two-Sided Bank Reconciliation (Bank Side vs. Book Side detail)", expanded=False):
+                    st.dataframe(
+                        two_sided_df.style.format({"amount": "${:,.2f}"}, na_rep="—"),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+
+
+
+            with st.expander(f"Unmatched Bank / Ledger Details ({len(ub)} bank / {len(ul)} ledger)", expanded=False):
+                st.markdown("**Unmatched bank transactions**")
+                st.dataframe(ub, use_container_width=True, hide_index=True)
+                st.markdown("**Unmatched ledger entries**")
+                st.dataframe(ul, use_container_width=True, hide_index=True)
 
             if "status" in ledger_m.columns:
                 cleared_count = (ledger_m["status"] == "CLEARED").sum()
@@ -262,87 +346,21 @@ with tab_recon:
                 st.caption(
                     f"Cleared status in window: {cleared_count} CLEARED / {uncleared_count} UNRECONCILED"
                 )
-            # --- Duplicate & Outlier / Anomaly Check ---
-            st.markdown("### Anomaly & Duplicate Check")
-            bank_anom_df = bank_m.rename(columns={"posted_date": "date"})
-            anomalies = detect_anomalies(
-                bank_anom_df,
-                amount_col="amount",
-                date_col="date",
-                desc_col="description",
-                category_col=None,
-            )
-            if anomalies.empty:
-                st.success("No duplicate or outlier anomalies detected in this statement.")
-            else:
-                st.warning(f"Found {len(anomalies)} potential anomaly/anomalies in the statement.")
-                st.dataframe(anomalies, use_container_width=True)
 
-            # --- Append MISSING_IN_LEDGER ---
-            if classified.empty or "type" not in classified.columns:
-                missing_in_ledger = pd.DataFrame()
-            else:
-                missing_in_ledger = classified[classified["type"] == "MISSING_IN_LEDGER"]
-
-            st.markdown("### Update Master Ledger")
-            if missing_in_ledger.empty:
-                st.info("No MISSING_IN_LEDGER items to append.")
-            else:
-                st.write(
-                    f"{len(missing_in_ledger)} bank transactions are missing from the ledger."
+            with st.expander("Anomaly & Duplicate Check", expanded=False):
+                bank_anom_df = bank_m.rename(columns={"posted_date": "date"})
+                anomalies = detect_anomalies(
+                    bank_anom_df,
+                    amount_col="amount",
+                    date_col="date",
+                    desc_col="description",
+                    category_col=None,
                 )
-                if st.button(
-                    "Append MISSING_IN_LEDGER items to master ledger",
-                    key="btn_append_ledger",
-                ):
-                    backup_path = backup_ledger_file(MASTER_LEDGER_PATH)
-
-                    updated = append_to_master_ledger(
-                        ledger_df, load_bank_df(bank_raw), missing_in_ledger
-                    )
-                    updated.to_csv(MASTER_LEDGER_PATH, index=False)
-
-                    log_action(
-                        "APPEND_LEDGER",
-                        f"Appended {len(missing_in_ledger)} MISSING_IN_LEDGER rows "
-                        f"({len(ledger_df)} -> {len(updated)} rows)",
-                        backup_file=backup_path,
-                    )
-
-                    st.session_state.results["ledger_df"] = updated
-                    bank = load_bank_df(bank_raw)
-                    ledger_filtered_new = filter_ledger_by_bank_dates(
-                        updated, bank, buffer_days=5
-                    )
-                    bank_m_new, ledger_m_new, ub_new, ul_new = reconcile(
-                        bank, ledger_filtered_new, date_tolerance_days=4
-                    )
-                    earliest_bank_date = (
-                        min(
-                            (datetime.strptime(d, "%m-%d-%y") for d in bank_raw["posted_date"]),
-                            default=None,
-                        )
-                        if not bank_raw.empty
-                        else None
-                    )
-                    classified_new = classify_exceptions(
-                        ub_new, ul_new, earliest_bank_date=earliest_bank_date
-                    )
-
-                    st.session_state.results.update({
-                        "ledger_filtered": ledger_filtered_new,
-                        "bank_m": bank_m_new,
-                        "ledger_m": ledger_m_new,
-                        "ub": ub_new,
-                        "ul": ul_new,
-                        "classified": classified_new,
-                    })
-
-                    st.success(
-                        f"Appended {len(missing_in_ledger)} entries. Saved updated ledger to {MASTER_LEDGER_PATH} "
-                        f"({len(updated)} total rows). Re-running reconciliation..."
-                    )
-                    st.rerun()
+                if anomalies.empty:
+                    st.success("No duplicate or outlier anomalies detected in this statement.")
+                else:
+                    st.warning(f"Found {len(anomalies)} potential anomaly/anomalies in the statement.")
+                    st.dataframe(anomalies, use_container_width=True, hide_index=True)
 
             # --- Undo Last Append ---
             can_undo, _ = can_undo_last_append()
@@ -382,12 +400,12 @@ with tab_recon:
                         st.rerun()
 
             # --- Reconciliation Action Log ---
-            st.markdown("### Reconciliation Action Log")
-            audit_df = init_audit_log()
-            if not audit_df.empty:
-                st.dataframe(audit_df, use_container_width=True)
-            else:
-                st.caption("No actions logged yet.")
+            with st.expander("Reconciliation Action Log", expanded=False):
+                audit_df = init_audit_log()
+                if not audit_df.empty:
+                    st.dataframe(audit_df, use_container_width=True, hide_index=True)
+                else:
+                    st.caption("No actions logged yet.")
 
             # --- Exception report download ---
             output = io.BytesIO()
@@ -407,6 +425,8 @@ with tab_recon:
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 key="dl_exception_report",
             )
+
+
         else:
             st.info(
                 "No ledger available — showing parsed transactions and balance verification only."
@@ -524,39 +544,46 @@ with tab_analyze:
             categorized = st.session_state["categorized_df"]
             summary = st.session_state["summary_df"]
 
-            st.markdown("### Category Summary")
-            st.dataframe(summary, use_container_width=True)
+            # --- Executive Summary Metrics ---
+            total_in = categorized[categorized["amount"] > 0]["amount"].sum()
+            total_out = categorized[categorized["amount"] < 0]["amount"].sum()
+            uncat = categorized[categorized["category"] == "UNCATEGORIZED"]
 
-            c1, c2, c3 = st.columns(3)
-            c1.metric("Total Transactions", len(categorized))
-            c2.metric(
-                "Total Inflows (+)",
-                f"${categorized[categorized['amount'] > 0]['amount'].sum():,.2f}",
-            )
-            c3.metric(
-                "Total Outflows (-)",
-                f"${categorized[categorized['amount'] < 0]['amount'].sum():,.2f}",
-            )
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Total Transactions", len(categorized))
+            m2.metric("Total Inflows (+)", f"${total_in:,.2f}")
+            m3.metric("Total Outflows (-)", f"${total_out:,.2f}")
+            m4.metric("Uncategorized", len(uncat))
 
-            st.markdown("### Categorized Transactions")
-            st.dataframe(categorized, use_container_width=True)
-
-            uncategorized = categorized[categorized["category"] == "UNCATEGORIZED"]
-            if not uncategorized.empty:
-                st.warning(
-                    f"{len(uncategorized)} transactions are UNCATEGORIZED — add keyword rules to classify them."
-                )
+            with st.expander(f"Category Summary ({len(summary)} categories)", expanded=False):
                 st.dataframe(
-                    uncategorized[["date", "amount", "description"]],
+                    summary.style.format({"total_amount": "${:,.2f}"}, na_rep="—"),
                     use_container_width=True,
+                    hide_index=True,
+                )
+
+            if not uncat.empty:
+                with st.expander(f"UNCATEGORIZED Review ({len(uncat)} items) - action needed", expanded=True):
+                    st.warning("Add keyword rules above to classify these transactions.")
+                    st.dataframe(
+                        uncat[["date", "amount", "description"]],
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+
+            with st.expander(f"Categorized Transactions ({len(categorized)} rows)", expanded=False):
+                st.dataframe(
+                    categorized.style.format({"amount": "${:,.2f}"}, na_rep="—"),
+                    use_container_width=True,
+                    hide_index=True,
                 )
 
             output = io.BytesIO()
             with pd.ExcelWriter(output, engine="openpyxl") as writer:
                 categorized.to_excel(writer, sheet_name="Categorized_Ledger", index=False)
                 summary.to_excel(writer, sheet_name="Category_Summary", index=False)
-                if not uncategorized.empty:
-                    uncategorized.to_excel(writer, sheet_name="Uncategorized_Review", index=False)
+                if not uncat.empty:
+                    uncat.to_excel(writer, sheet_name="Uncategorized_Review", index=False)
                 st.session_state.rules_df.to_excel(writer, sheet_name="Rules_Applied", index=False)
             output.seek(0)
 
@@ -855,32 +882,45 @@ with tab_explorer:
         if bva_df.empty:
             st.info("No budget data available yet — set budgets in the expander above.")
         else:
-            st.dataframe(bva_df, use_container_width=True)
+            st.dataframe(
+                bva_df.style.format(
+                    {"budget": "${:,.2f}", "actual_included": "${:,.2f}", "variance": "${:,.2f}"},
+                    na_rep="—",
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
             over_cats = bva_df[bva_df["status"] == "OVER BUDGET"]["category"].tolist()
             if over_cats:
                 st.warning(f"Over budget in: {', '.join(over_cats)}")
 
-        st.markdown("### Anomaly Check (Current Filter)")
-        anomalies_explorer = detect_anomalies(
-            active_df,
-            amount_col="deduction_amount",
-            date_col="date",
-            desc_col="description",
-            category_col="category",
-        )
-        if anomalies_explorer.empty:
-            st.success("No duplicate or outlier anomalies in the filtered set.")
-        else:
-            st.warning(
-                f"Found {len(anomalies_explorer)} potential anomaly/anomalies in the current selection."
+        with st.expander("Anomaly Check (Current Filter)", expanded=False):
+            anomalies_explorer = detect_anomalies(
+                active_df,
+                amount_col="deduction_amount",
+                date_col="date",
+                desc_col="description",
+                category_col="category",
             )
-            st.dataframe(anomalies_explorer, use_container_width=True)
+            if anomalies_explorer.empty:
+                st.success("No duplicate or outlier anomalies in the filtered set.")
+            else:
+                st.warning(
+                    f"Found {len(anomalies_explorer)} potential anomaly/anomalies in the current selection."
+                )
+                st.dataframe(anomalies_explorer, use_container_width=True, hide_index=True)
 
-        st.markdown("#### Summary by Category (Current Filter)")
-        if not cat_summary_df.empty:
-            st.dataframe(cat_summary_df, use_container_width=True)
-        else:
-            st.info("No transactions match the current filter.")
+        with st.expander("Summary by Category (Current Filter)", expanded=False):
+            if not cat_summary_df.empty:
+                st.dataframe(
+                    cat_summary_df.style.format(
+                        {"included_total": "${:,.2f}", "excluded_total": "${:,.2f}"}, na_rep="—"
+                    ),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+            else:
+                st.info("No transactions match the current filter.")
 
         # Export deduction workbook
         output = io.BytesIO()
@@ -976,13 +1016,13 @@ with tab_batch:
     bcol1, bcol2 = st.columns(2)
     with bcol1:
         auto_append = st.checkbox(
-            "Automatically append MISSING_IN_LEDGER items after each statement",
-            value=True,
+            "Automatically append MISSING_IN_LEDGER items (skips review)",
+            value=False,
             key="batch_auto_append",
         )
     with bcol2:
         reset_ledger_first = st.checkbox(
-            "Start from uploaded/local ledger (unchecked = auto-create from first PDF if no ledger exists)",
+            "Reset ledger and bootstrap from first PDF",
             value=False,
             key="batch_reset_ledger",
         )
@@ -1124,19 +1164,37 @@ with tab_batch:
                     })
                     ledger_history_snapshots.append(working_ledger.copy())
 
-                # 3. Show batch summary
+                # 3. Executive Batch Summary
+                total_parsed = sum(s["parsed_tx"] for s in batch_summaries)
+                total_missing = sum(s["missing_in_ledger"] for s in batch_summaries)
+                total_appended = sum(s["appended"] for s in batch_summaries)
+                total_disc = sum(s["balance_discrepancies"] for s in batch_summaries)
+
                 st.success(
                     f"Batch complete: processed {len(batch_summaries)} statement(s). "
                     f"Final ledger has {len(working_ledger)} rows."
                 )
+
+                b1, b2, b3, b4 = st.columns(4)
+                b1.metric("Statements Processed", len(batch_summaries))
+                b2.metric("Total Tx Parsed", total_parsed)
+                b3.metric("Missing / Appended", f"{total_missing} / {total_appended}")
+                b4.metric("Balance Warnings", total_disc)
+
                 batch_summary_df = pd.DataFrame(batch_summaries)
-                st.markdown("### Batch Summary")
-                st.dataframe(batch_summary_df, use_container_width=True)
+
+                with st.expander(f"Batch Summary Table ({len(batch_summaries)} statements)", expanded=False):
+                    st.dataframe(
+                        batch_summary_df.style.format(
+                            {"parsed_tx": "{:,}", "missing_in_ledger": "{:,}", "appended": "{:,}"}
+                        ),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
 
                 # 4. Refresh session state so other tabs see the updated ledger
                 st.session_state["batch_last_ledger"] = working_ledger
                 if "categorized_df" in st.session_state:
-                    # Force re-categorization when user switches to Tab 2/3
                     fresh_cat = categorize_transactions(working_ledger, st.session_state.rules_df)
                     st.session_state["categorized_df"] = fresh_cat
                     st.session_state["summary_df"] = build_category_summary(fresh_cat)
@@ -1148,8 +1206,6 @@ with tab_batch:
                     batch_summary_df.to_excel(writer, sheet_name="Batch_Summary", index=False)
                     working_ledger.to_excel(writer, sheet_name="Final_Master_Ledger", index=False)
                     init_audit_log().to_excel(writer, sheet_name="Audit_Log", index=False)
-
-                    # Include the last statement's classified exceptions if available
                     if not classified.empty:
                         classified.to_excel(writer, sheet_name="Last_Statement_Exceptions", index=False)
 

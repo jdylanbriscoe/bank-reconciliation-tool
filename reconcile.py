@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 from datetime import datetime, timedelta
 from datetime import datetime as dt
@@ -67,66 +68,74 @@ def filter_ledger_by_bank_dates(
     return ledger[date_mask | uncleared_mask | cleared_here].reset_index(drop=True)
 
 
+CHECK_RE = re.compile(r"(?:CHECK|CHK)\s*#?\s*(\d+)", re.I)
+
+
+def check_no(text):
+    m = CHECK_RE.search(str(text))
+    return m.group(1) if m else None
+
+
 def reconcile(bank, ledger, date_tolerance_days=2, amount_tolerance=0.01):
     """
-    Match bank transactions to ledger entries.
-    Uses bank convention: outflow (-) negative, inflow (+) positive.
-    Adds matched flags, updates 'status' (CLEARED / UNRECONCILED),
-    and records 'cleared_date' when matched.
+    Pass 1: amount + date window (or a row already cleared on that bank date).
+    Pass 2: uncleared items up to 180 days old, by check number or a unique amount.
+    Ambiguous late matches are listed in bank['candidates'] for manual confirmation.
     """
-    bank = bank.copy()
-    ledger = ledger.copy()
+    bank, ledger = bank.copy(), ledger.copy()
+    bank["matched"], ledger["matched"] = False, False
+    bank["match_ref"], bank["candidates"] = None, ""
+    for col, default in [("status", "UNRECONCILED"), ("cleared_date", "")]:
+        ledger[col] = ledger[col].fillna(default) if col in ledger.columns else default
+    cleared = ledger["status"].str.upper() == "CLEARED"
+    # cleared_amount is set when the bank cleared an item at the wrong amount
+    target = ledger["amount"]
+    if "cleared_amount" in ledger.columns:
+        target = pd.to_numeric(ledger["cleared_amount"], errors="coerce").fillna(target)
 
-    bank["matched"] = False
-    ledger["matched"] = False
-    bank["match_ref"] = None
+    def same(bi, li):
+        a, b = check_no(bank.at[bi, "description"]), check_no(ledger.at[li, "description"])
+        return abs(bank.at[bi, "bank_amount"] - target[li]) <= amount_tolerance and not (a and b and a != b)
 
-    if "status" not in ledger.columns:
-        ledger["status"] = "UNRECONCILED"
-    else:
-        ledger["status"] = ledger["status"].fillna("UNRECONCILED")
+    def gap(bi, li):
+        return (parse_date(bank.at[bi, "posted_date"]) - parse_date(ledger.at[li, "date"])).days
 
-    if "cleared_date" not in ledger.columns:
-        ledger["cleared_date"] = ""
-    else:
-        ledger["cleared_date"] = ledger["cleared_date"].fillna("")
+    def take(bi, li):
+        bank.at[bi, "matched"] = ledger.at[li, "matched"] = True
+        bank.at[bi, "match_ref"] = ledger.at[li, "ref_id"]
+        ledger.at[li, "status"] = "CLEARED"
+        ledger.at[li, "cleared_date"] = bank.at[bi, "posted_date"]
 
-    bank_dates = [parse_date(d) for d in bank["posted_date"]]
-    ledger_dates = [parse_date(d) for d in ledger["date"]]
-
-    start = min(bank_dates)
-    was_cleared = ledger["status"].astype(str).str.upper() == "CLEARED"
-    old = ledger["cleared_date"].apply(lambda d: bool(str(d)) and parse_date(d) < start)
-    closed = was_cleared & old
-
-    for bi, brow in bank.iterrows():
-        best = None
-        for li, lrow in ledger.iterrows():
-            if ledger.at[li, "matched"] or closed[li]:
+    for bi in bank.index:
+        for li in ledger.index:
+            if ledger.at[li, "matched"] or not same(bi, li):
                 continue
-            if abs(brow["bank_amount"] - lrow["amount"]) > amount_tolerance:
-                continue
-            gap = (bank_dates[bi] - ledger_dates[li]).days
-            # Uncleared items may clear weeks later; a re-run must find the same
-            # row again by the date it cleared.
-            late = not was_cleared[li] and 0 < gap <= 180
-            rerun = was_cleared[li] and str(lrow["cleared_date"]) == brow["posted_date"]
-            if abs(gap) > date_tolerance_days and not (late or rerun):
-                continue
-            best = li
-            break
+            if cleared[li]:
+                d = str(ledger.at[li, "cleared_date"])
+                ok = d == bank.at[bi, "posted_date"] or (not d and abs(gap(bi, li)) <= date_tolerance_days)
+            else:
+                ok = abs(gap(bi, li)) <= date_tolerance_days
+            if ok:
+                take(bi, li)
+                break
 
-        if best is not None:
-            bank.at[bi, "matched"] = True
-            ledger.at[best, "matched"] = True
-            bank.at[bi, "match_ref"] = ledger.at[best, "ref_id"]
-            ledger.at[best, "status"] = "CLEARED"
-            ledger.at[best, "cleared_date"] = brow["posted_date"]
+    late = {
+        bi: [li for li in ledger.index
+             if not cleared[li] and not ledger.at[li, "matched"] and same(bi, li) and 0 < gap(bi, li) <= 180]
+        for bi in bank.index[~bank["matched"]]
+    }
+    for bi, c in late.items():
+        number = check_no(bank.at[bi, "description"])
+        exact = [li for li in c if number and check_no(ledger.at[li, "description"]) == number]
+        c = exact or c
+        rivals = [x for x, other in late.items() if x != bi and set(c) & set(other)]
+        if len(c) == 1 and not ledger.at[c[0], "matched"] and (exact or not rivals):
+            take(bi, c[0])
+        elif c:
+            bank.at[bi, "candidates"] = ";".join(str(ledger.at[li, "ref_id"]) for li in c)
 
-    unmatched_bank = bank[~bank["matched"]]
-    unmatched_ledger = ledger[~ledger["matched"] & (ledger["status"] != "CLEARED")]
-
-    return bank, ledger, unmatched_bank, unmatched_ledger
+    unmatched_ledger = ledger[~ledger["matched"] & (ledger["status"].str.upper() != "CLEARED")]
+    return bank, ledger, bank[~bank["matched"]], unmatched_ledger
 
 
 def similarity(a: str, b: str) -> float:
@@ -150,6 +159,14 @@ def classify_exceptions(
     results = []
 
     for bi, brow in ub.iterrows():
+        if brow.get("candidates", ""):
+            results.append({
+                "type": "NEEDS_CONFIRMATION", "bank_date": brow["posted_date"],
+                "bank_amount": brow["bank_amount"], "ledger_ref": None, "ledger_date": None,
+                "ledger_amount": None, "diff": None, "description": brow["description"][:70],
+                "candidates": brow["candidates"],
+            })
+            continue
         best_li = None
         best_score = 0.0
         for li, lrow in ul.iterrows():
@@ -205,7 +222,7 @@ def classify_exceptions(
         if lrow["paired_with"] is None:
             ledger_dt = datetime.strptime(lrow["date"], "%m-%d-%y")
             if cutoff_date is not None and ledger_dt < cutoff_date:
-                exc_type = "PRIOR_PERIOD_CUTOFF"
+                exc_type = "CARRIED_FORWARD_OUTSTANDING"
             else:
                 exc_type = "MISSING_IN_BANK"
 
@@ -492,32 +509,77 @@ def detect_anomalies(
 
     return pd.DataFrame(results).drop_duplicates(subset=["row_index", "anomaly_type"]).reset_index(drop=True)
 
-def build_two_sided_reconciliation(bank_raw, ledger_full, classified, opening_book_balance=0.0):
+def bank_key(date, amount, description):
+    return f"B|{date}|{float(amount):.2f}|{str(description)[:40]}"
+
+
+def rec_items(bank_raw, ledger_full, classified, saved=None):
+    """
+    Single source for the screen and the Excel package.
+    Returns (statement ending balance, ledger rows through period end, reconciling items).
+    """
     end = max(parse_date(d) for d in bank_raw["posted_date"])
     anchor = bank_raw["ending_balance"].last_valid_index()
-    after = bank_raw.loc[anchor:].iloc[1:]
+    tail = bank_raw.loc[anchor:].iloc[1:]
     ending = float(bank_raw.at[anchor, "ending_balance"]) + sum(
-        -a if s == "-" else a for a, s in zip(after["amount"], after["sign"]))
-
+        -a if s == "-" else a for a, s in zip(tail["amount"], tail["sign"]))
     book = ledger_full[ledger_full["date"].apply(parse_date) <= end]
-    cleared = book.apply(lambda r: str(r["status"]).upper() == "CLEARED" and (
-        pd.isna(r["cleared_date"]) or not str(r["cleared_date"])
-        or parse_date(r["cleared_date"]) <= end), axis=1)
-    mism = classified[classified["type"] == "AMOUNT_MISMATCH"] if len(classified) else classified
-    missing = classified[classified["type"] == "MISSING_IN_LEDGER"] if len(classified) else classified
-    refs = set(mism["ledger_ref"]) if len(mism) else set()
-    out = book[~cleared & ~book["ref_id"].isin(refs)]["amount"]
-    m = missing["bank_amount"].astype(float) if len(missing) else pd.Series(dtype=float)
 
-    dit, oc = out[out > 0].sum(), -out[out < 0].sum()
-    cr, ch = m[m > 0].sum(), -m[m < 0].sum()
-    err = float(mism["diff"].sum()) if len(mism) else 0.0
+    errors = {}
+    if saved is not None and len(saved):
+        for _, r in saved[saved["disposition"] == "BANK_ERROR"].iterrows():
+            if parse_date(r["txn_date"]) <= end:
+                errors[r["key"]] = r
+
+    items, mismatched = [], set()
+
+    def add(code, key, kind, date, amount, desc):
+        items.append({"code": code, "key": key, "type": kind, "txn_date": date,
+                      "amount": float(amount), "description": desc})
+
+    for _, r in classified.iterrows():
+        if r["type"] == "AMOUNT_MISMATCH":
+            mismatched.add(r["ledger_ref"])
+        if r["type"] not in ("MISSING_IN_LEDGER", "AMOUNT_MISMATCH"):
+            continue
+        key = bank_key(r["bank_date"], r["bank_amount"], r["description"])
+        if key in errors:
+            continue
+        if r["type"] == "AMOUNT_MISMATCH":
+            add("BOOK_ERR", key, r["type"], r["bank_date"], r["diff"], r["description"])
+        else:
+            add("UNREC_CR" if r["bank_amount"] > 0 else "UNREC_CH", key, r["type"],
+                r["bank_date"], r["bank_amount"], r["description"])
+
+    for _, r in book.iterrows():
+        done = str(r.get("status", "")).upper() == "CLEARED" and (
+            pd.isna(r.get("cleared_date")) or not str(r.get("cleared_date"))
+            or parse_date(r["cleared_date"]) <= end)
+        if not done and r["ref_id"] not in mismatched:
+            add("DIT" if r["amount"] > 0 else "OC", f"L|{r['ref_id']}", "OUTSTANDING",
+                r["date"], r["amount"], r["description"])
+
+    # bank_amount on a saved bank error is the amount the bank got wrong
+    for key, r in errors.items():
+        add("BANK_ADJ", key, "BANK_ERROR", r["txn_date"], -float(r["amount"]), r["description"])
+
+    cols = ["code", "key", "type", "txn_date", "amount", "description"]
+    return round(ending, 2), book, pd.DataFrame(items, columns=cols)
+
+
+def build_two_sided_reconciliation(bank_raw, ledger_full, classified, opening_book_balance=0.0, saved=None):
+    ending, book, items = rec_items(bank_raw, ledger_full, classified, saved)
+    total = items.groupby("code")["amount"].sum()
+    dit, oc = total.get("DIT", 0.0), -total.get("OC", 0.0)
+    cr, ch = total.get("UNREC_CR", 0.0), -total.get("UNREC_CH", 0.0)
+    err, adj = total.get("BOOK_ERR", 0.0), total.get("BANK_ADJ", 0.0)
     bal = opening_book_balance + book["amount"].sum()
-    adj_bank, adj_book = ending + dit - oc, bal + cr - ch + err
+    adj_bank, adj_book = ending + dit - oc + adj, bal + cr - ch + err
     rows = [
         ("Bank Side", "Statement Ending Balance", ending),
         ("Bank Side", "+ Deposits in Transit", dit),
         ("Bank Side", "- Outstanding Checks/Debits", oc),
+        ("Bank Side", "± Bank Errors", adj),
         ("Bank Side", "= Adjusted Bank Balance", adj_bank),
         ("Book Side", "Book Balance (opening + ledger activity)", bal),
         ("Book Side", "+ Unrecorded Credits", cr),

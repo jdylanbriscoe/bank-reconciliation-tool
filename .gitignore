@@ -16,3 +16,12 @@ audit_log.csv
 backups/
 manual_overrides.csv
 budget.csv
+exceptions.csv
+journal_entries.csv
+account_settings.json
+settings.json
+reconciliation_package.xlsx
+close_package.xlsx
+categorized_ledger.xlsx
+deduction_explorer.xlsx
+batch_reconciliation_report.xlsx

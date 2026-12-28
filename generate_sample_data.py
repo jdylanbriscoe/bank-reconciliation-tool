@@ -21,14 +21,20 @@ month2 = [
 ]
 
 
-def build_pdf(path, rows, starting_balance=1000.00, account_name="Sample Business Checking"):
+month3 = [
+    ("02-05-26", "02-05-26", "+", 150.00, "MOBILE DEPOSIT CLIENT PAYMENT", 1920.30),
+    ("02-10-26", "02-10-26", "-", 15.00, "MONTHLY SERVICE FEE", 1905.30),
+]
+
+
+def build_pdf(path, rows, starting_balance=1000.00, account_name="Sample Business Checking", period="Jan 2026"):
     c = canvas.Canvas(path, pagesize=letter)
     width, height = letter
 
     c.setFont("Helvetica-Bold", 14)
     c.drawString(50, height - 50, "SAMPLE BANK STATEMENT (SYNTHETIC DEMO DATA)")
     c.setFont("Helvetica", 10)
-    c.drawString(50, height - 70, f"Account: {account_name}   |   Statement Period: Jan 2026")
+    c.drawString(50, height - 70, f"Account: {account_name}   |   Statement Period: {period}")
 
     y = height - 110
     c.setFont("Helvetica-Bold", 9)
@@ -63,6 +69,9 @@ def build_pdf(path, rows, starting_balance=1000.00, account_name="Sample Busines
 
 build_pdf(os.path.join(OUT_DIR, "sample_statement_1.pdf"), month1, starting_balance=1000.00)
 build_pdf(os.path.join(OUT_DIR, "sample_statement_2.pdf"), month2, starting_balance=1334.50)
+
+
+build_pdf(os.path.join(OUT_DIR, "sample_statement_3.pdf"), month3, starting_balance=1770.30, period="Feb 2026")
 
 
 def ledger_from_rows(rows):

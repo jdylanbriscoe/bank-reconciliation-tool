@@ -21,9 +21,22 @@ A Python + Streamlit toolkit that parses bank statement PDFs, verifies running-b
 - **PDF Parsing**: Extracts transactions from bank statement PDFs (handles multi-line descriptions and footer noise).
 - **Running Balance Verification**: Validates cumulative arithmetic against printed balance anchors in the statement.
 - **Master Ledger Workflow**: Filters the ledger to the statement date window, reconciles month-over-month, and appends verified `MISSING_IN_LEDGER` bank items with sequential `LEDGER-XXXX` IDs.
-- **Exception Classification**: `AMOUNT_MISMATCH`, `MISSING_IN_LEDGER`, `MISSING_IN_BANK`, `PRIOR_PERIOD_CUTOFF`.
+- **Exception Classification**: `AMOUNT_MISMATCH`, `MISSING_IN_LEDGER`, `MISSING_IN_BANK`, `CARRIED_FORWARD_OUTSTANDING`, `NEEDS_CONFIRMATION`.
 - **Proof of Reconciliation & Cleared Status**: Computes Beginning Balance + Cleared Credits − Cleared Debits vs. Printed Ending Balance, and tracks `CLEARED` / `UNRECONCILED` status per ledger entry.
 - **Audit Log & Undo**: Backs up the ledger before mutations (`CREATE_LEDGER`, `APPEND_LEDGER`, `UNDO_APPEND`), logs actions to `audit_log.csv`, and provides one-click undo for the last append.
+- **Exception Review Queue with Aging & Dispositions**:
+  - Every unmatched item gets a disposition (`POST_TO_LEDGER`, `OUTSTANDING`, `INVESTIGATE`, `BANK_ERROR`), an age bucket (0–30, 31–60, 61–90, 90+ days as of statement end date), and a note.
+  - Proposed journal entries (debit/credit accounts) generated before posting; bank errors require notes.
+  - Late-clearing matches up to 180 days by check number or unique amount; ambiguous matches go to manual confirmation (`NEEDS_CONFIRMATION`).
+  - Persisted to `exceptions.csv`.
+- **Two-Sided Bank Reconciliation & Roll-Forward**:
+  - Bank Side: Statement Ending + Deposits in Transit − Outstanding Checks ± Bank Errors = Adjusted Bank Balance.
+  - Book Side: Opening Book Balance + Ledger Activity + Unrecorded Credits − Unrecorded Charges ± Book Errors = Adjusted Book Balance.
+  - Unexplained Difference shown live; carry-forward keeps older `UNRECONCILED` items visible across months.
+- **One-Page Reconciliation Package**:
+  - Print-ready `reconciliation_package.xlsx` with live Excel formulas tracing totals, preparer/reviewer sign-off, and open items; persisted opening balance and account name via `account_settings.json`.
+- **UI Themes**:
+  - Built-in preset switcher (Soft Slate, Navy Financial, Sage Warm) plus a custom color theme builder in the top-right popover.
 - **Ledger Analyzer & Categorizer**:
   - Rule-based transaction categorization using editable keyword rules (`category_rules.csv`).
   - Starter generic category set + ability to add/edit/reset rules in the Streamlit UI.
@@ -49,8 +62,8 @@ A Python + Streamlit toolkit that parses bank statement PDFs, verifies running-b
 
 ```text
 Reconciliation:  Bank PDF → parse → verify running balance → filter ledger → reconcile
-                 → classify exceptions → proof of reconciliation → append missing items
-                 → audit log + undo support → exception_report.xlsx
+                 → classify exceptions → proof of reconciliation → review queue / append
+                 → two-sided rec → audit log + undo → reconciliation_package.xlsx
 
 Ledger Analysis: Ledger CSV → apply keyword rules → summarize categories
                  → categorize → categorized_ledger.xlsx
@@ -70,8 +83,10 @@ pip install -r requirements.txt
 python -m streamlit run app.py
 ```
 
-Open `http://localhost:8501` and use the four tabs:
-1. **Bank Reconciliation**: Parse statements, verify balances, reconcile, append/undo, view audit log, and download exception reports.
+Open `http://localhost:8501`. In the top-right corner, use the **Theme** button to switch between Soft Slate, Navy Financial, Sage Warm, or build a custom palette.
+
+Use the four tabs:
+1. **Bank Reconciliation**: Set Account name and **Opening Book Balance** (`$1,000.00` for demo data), upload a statement PDF and ledger CSV, run reconciliation, review dispositions in the **Exception Review Queue**, post approved entries, and download `reconciliation_package.xlsx` or `exception_report.xlsx`.
 2. **Ledger Analyzer**: Edit category rules, run categorization, and view category summaries.
 3. **Transaction & Deduction Explorer**: Filter by date/category/flow, uncheck personal items, set manual overrides/memos, run anomaly checks, compare budgets vs. actuals, and build the full close package.
 4. **Batch PDF Reconciliation**: Upload multiple PDFs to process statements chronologically in one run.
@@ -82,13 +97,25 @@ Synthetic sample files live in `sample_data/`:
 
 ```bash
 python generate_sample_data.py
+python tests/test_rollforward.py
 ```
 
-Then upload `sample_data/sample_statement_1.pdf` and `sample_data/sample_statement_2.pdf` in the **Batch PDF Reconciliation** tab (or run them sequentially in Tab 1), then switch to Tabs 2 and 3 to test categorization, deduction exclusion, anomaly checks, and budget comparisons.
+The test script verifies all three sample months:
+- **Statement 1**: Adjusted balance `$1,234.50` (Check #1042 and the `$150` deposit remain outstanding)
+- **Statement 2**: Adjusted balance `$1,920.30` (Check #1042 clears, `$150` deposit carries forward)
+- **Statement 3**: Adjusted balance `$1,905.30` (`$150` deposit clears late, `$15` fee posted)
+
+To test in the UI (Tab 1):
+1. Save **Opening Book Balance** = `1000.00`.
+2. Upload `sample_data/sample_statement_1.pdf` with `sample_data/sample_ledger.csv` → Run Reconciliation.
+3. Remove the ledger upload (leave blank so it uses local `internal_ledger.csv`), upload `sample_statement_2.pdf` → set new items in the **Exception Review Queue** to `POST_TO_LEDGER` → Save and post.
+4. Upload `sample_statement_3.pdf` → post the new `$15` fee → confirm `Unexplained Difference = $0.00`.
 
 ## Limitations & Next Steps
 
 - Parsing currently expects a text-based `MM-DD-YY` layout; scanned/image PDFs require OCR.
 - Matching uses greedy date/amount pairing; ambiguous identical transactions could benefit from min-cost bipartite matching.
 - Categorization uses deterministic keyword rules; future versions could add fuzzy/AI-assisted merchant normalization and manual overrides persisted directly to the ledger.
+- Batch tab uses direct reconciliation (optional auto-append) and does not route items through the interactive review queue.
+- App currently handles one account at a time; multi-account internal transfer detection is a next step.
 - Future improvements: support multiple bank layouts via coordinate-based parsing, SQLite persistence, and richer 1099/vendor grouping.
